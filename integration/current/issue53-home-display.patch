@@ -236,29 +236,72 @@ index 65c2af8..8ef035f 100644
  	// Warnings on the filled strip (SCAN, MON, ROAM, unread, the lock, a low battery): dark amber where it reads, dark
  	// blue on the warm strips where amber can't; at least 5:1 on its strip after RGB565 rounding
  	static const color_t warn[UI_ACCENT_COUNT] = {
-@@ -516,6 +517,21 @@ static bool strip_fits(const font_t *f, int lx, int rx, const char *word)
+@@ -516,6 +517,64 @@ static bool strip_fits(const font_t *f, int lx, int rx, const char *word)
  	return lx + gfx_text_width(f, word) + 2 * f->w <= rx;
  }
  
-+// Small dish, feed and two radio waves, scaled by the normal status font.
++// RadioFoundry GPS glyphs, sized to the status strip.
 +#if CONFIG_GPS
-+static void draw_gps(const font_t *f, int x, int y, color_t color)
++// The rows, bit x of a row is pixel x: each dish's bowl (h rows), then its feed arm and waves from the top row down,
++// only as many rows as they reach
++static const uint32_t gps_rows[] = {
++	// 6 px: bowl, feed, waves
++	0x0, 0x1, 0x3, 0x7, 0xf, 0x1e,
++	0x20, 0x10, 0x8,
++	0x280, 0x500, 0x500, 0x280,
++	// 8 px: bowl, feed, waves
++	0x0, 0x3, 0x7, 0xf, 0x1f, 0x3f, 0x7e, 0x3c,
++	0xc0, 0x20, 0x10,
++	0xa00, 0x500, 0xa00, 0xa00, 0x500,
++	// 11 px: bowl, feed, waves
++	0x0, 0x0, 0x2, 0x7, 0xf, 0x1f, 0x3f, 0x7f, 0xfe, 0xfc, 0x30,
++	0x600, 0x300, 0x80, 0x40, 0x20,
++	0x9000, 0x12000, 0x12000, 0x12000, 0x9000,
++	// 13 px: bowl, feed, waves
++	0x0, 0x0, 0x0, 0x2, 0x7, 0xf, 0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3fe, 0x1fc,
++	0x0, 0xc00, 0xe00, 0x300, 0x80, 0x40, 0x20,
++	0x0, 0x12000, 0x24000, 0x24000, 0x48000, 0x24000, 0x24000, 0x12000,
++};
++typedef struct {
++	uint8_t h, w;		// height; width, the waves' room kept
++	uint8_t feed, waves;	// rows of each in gps_rows after the bowl
++	uint8_t at;		// the bowl's first row in gps_rows
++} gps_glyph_t;
++static const gps_glyph_t gps_glyphs[] = {
++	{ 6, 11, 3, 4, 0 },
++	{ 8, 12, 3, 5, 13 },
++	{ 11, 17, 5, 5, 29 },
++	{ 13, 19, 7, 8, 50 },
++};
++
++// The tallest dish no taller than h, the bars' height, so it keeps the strip's top margin (the smallest below that)
++static const gps_glyph_t *gps_glyph(int h)
 +{
-+	int d = f->h >= 16 ? 2 : 1;
-+	int top = y + (f->h - 7 * d) / 2;
-+	gfx_fill(x + d, top + 2 * d, d, 3 * d, color);
-+	gfx_fill(x + 2 * d, top + 5 * d, 3 * d, d, color);
-+	gfx_fill(x + 3 * d, top + 3 * d, d, 2 * d, color);
-+	gfx_fill(x + 4 * d, top + 2 * d, d, d, color);
-+	gfx_fill(x + 5 * d, top, 2 * d, d, color);
-+	gfx_fill(x + 7 * d, top + d, d, 2 * d, color);
++	const gps_glyph_t *g = &gps_glyphs[0];
++	for (size_t i = 1; i < sizeof gps_glyphs / sizeof gps_glyphs[0]; i++)
++		if (gps_glyphs[i].h <= h)
++			g = &gps_glyphs[i];
++	return g;
++}
++
++static void gps_icon(int x, int y, const gps_glyph_t *g, uint8_t state, color_t fg)
++{
++	const uint32_t *bowl = &gps_rows[g->at], *feed = bowl + g->h, *waves = feed + g->feed;
++	for (int r = 0; r < g->h; r++) {
++		uint32_t row = bowl[r];
++		if (state == UI_GPS_FIX)
++			row |= (r < g->feed ? feed[r] : 0) | (r < g->waves ? waves[r] : 0);
++		for (int c = 0; c < g->w; c++)
++			if (row & (1u << c))
++				gfx_pixel(x + c, y + r, fg);
++	}
 +}
 +#endif
 +
  // The pill shows st instead of v->state: the hotspot screen shows what the hotspot does without a copy of the whole
  // view on the UI task's stack (the UI task's deepest path, stack check)
  static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t *s, const char *prefix, const char *name)
-@@ -657,11 +673,12 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+@@ -657,11 +716,12 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
  	if (v->aprs_tx)
  		mw = "FM";
  	int lx = gfx_text(f, x, ty, mw, sfg);
@@ -274,20 +317,21 @@ index 65c2af8..8ef035f 100644
  		lx = draw_voice_lock(f, lx + f->w / 2, ty, swarn);
  #if CONFIG_DUAL_WATCH
  	if (s->dual.on && !v->aprs_tx && strip_fits(f, lx, rx, TR(TOP_CHIP_DUAL, "DUAL")))
-@@ -701,6 +718,12 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+@@ -701,6 +761,13 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
  			}
  		}
  	}
 +#endif
 +#if CONFIG_GPS
-+	int gps_width = f->h >= 16 ? 16 : 8;
-+	if (!titled && s->gps_status != UI_GPS_OFF && lx + f->w + gps_width <= rx &&
++	const gps_glyph_t *gps = gps_glyph(ih);
++	if (!titled && s->gps_status != UI_GPS_OFF && lx + f->w + gps->w <= rx &&
 +	    (s->gps_status == UI_GPS_FIX || (s->now_ms / 1000u) % 2u == 0))
-+		draw_gps(f, lx + f->w / 2, ty, s->gps_status == UI_GPS_FIX ? sfg : swarn);
++		gps_icon(lx + f->w / 2, ty + f->ascent - gps->h, gps, s->gps_status,
++			 s->gps_status == UI_GPS_FIX ? sfg : swarn);
  #endif
  	if (!titled)
  		return L->strip_h;
-@@ -1248,7 +1271,8 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+@@ -1248,7 +1315,8 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
  			sb_freq(&b, v->ch.tx_hz);
  			zone = buf;
  		}
@@ -297,7 +341,7 @@ index 65c2af8..8ef035f 100644
  		kawaii_card(0, L->channel_y - 8, w, L->sep_y - L->channel_y + 8,
  			ui_theme == 2 ? ui_col.bg : ROSE_CARD);
  		kawaii_bow(w / 2 - 9, L->channel_y - 13, ui_col.priv);
-@@ -1290,7 +1314,7 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+@@ -1290,7 +1358,7 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
  	}
  #endif
  
@@ -306,7 +350,7 @@ index 65c2af8..8ef035f 100644
  		// Zone (or VFO and its step) left, position in the zone right
  		char right[16];
  		sb_init(&b, right, sizeof right);
-@@ -2801,7 +2825,7 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+@@ -2801,7 +2869,7 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
  	ui_draw_bottom(s, hint);
  }
  
@@ -315,7 +359,7 @@ index 65c2af8..8ef035f 100644
  {
  #if CONFIG_DUAL_WATCH
  	if (s->dual.on) {
-@@ -2850,6 +2874,26 @@ void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
+@@ -2850,6 +2918,26 @@ void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
  	ui_draw_bottom(s, home_hint(v, s));
  }
  
@@ -342,7 +386,7 @@ index 65c2af8..8ef035f 100644
  #if CONFIG_DUAL_WATCH
  // --- Dual watch Home (docs/ux/dual-watch.md 3) ---
  // Two panes, A over B, the same size: neither channel is second class. Each pane has a letter tag, the channel's
-@@ -3198,10 +3242,12 @@ static void dual_pane(const radio_view_t *v, const ui_state_t *s, int i, int y,
+@@ -3198,10 +3286,12 @@ static void dual_pane(const radio_view_t *v, const ui_state_t *s, int i, int y,
  		dual_row3(p, dual_r3, sizeof dual_r3);
  		gfx_text_fit(df, dual_r3, r3 - x0, buf, sizeof buf);
  		int lx = gfx_text(df, x0, y3, buf, ui_col.dim);
@@ -359,7 +403,7 @@ index 65c2af8..8ef035f 100644
  	}
  }
  
-@@ -3393,13 +3439,46 @@ static void __attribute__((noinline)) dual_choose(int avail, int gap, dual_fit_t
+@@ -3393,13 +3483,46 @@ static void __attribute__((noinline)) dual_choose(int avail, int gap, dual_fit_t
  	*out = *ft;
  }
  
@@ -407,7 +451,7 @@ index 65c2af8..8ef035f 100644
  		dual_large(v, s);
  	} else {
  		int top = L->strip_h, gap = gfx_height() >= UI_TALL_PX ? 6 : 2, pad;
-@@ -3419,7 +3498,7 @@ void ui_draw_home_dual(const radio_view_t *v, const ui_state_t *s)
+@@ -3419,7 +3542,7 @@ void ui_draw_home_dual(const radio_view_t *v, const ui_state_t *s)
  		dual_activity(v, s, ay, ft->act ? (L->hint_y - ay) / sm->h : 0);
  	}
  	ui_draw_banner(s);
