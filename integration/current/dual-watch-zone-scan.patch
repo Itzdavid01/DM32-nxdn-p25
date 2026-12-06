@@ -1,0 +1,540 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -523,6 +523,7 @@
+ 	bool rx2;		// dual watch hears both channels at once: the second receiver has the one not selected
+ 	uint8_t dual_busy;	// dual watch on one receiver: bit i, channel i had a signal when the receiver last looked
+ 				// at it during the wait after a call on the other (shown, not played)
++	bool dual_zone_scan;	// sweep the selected pane's zone while watching the other pane
+ 	uint8_t dual_sel;	// dual watch: the selected channel as last asked for (0 A, 1 B); the UI follows a change
+ 				// it didn't ask for (the debug link)
+ 	uint8_t dual_stops;	// counts dual watch stops by radio_req_scan (stop, cancel, toggle): the UI keeps it off
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -4871,12 +4871,17 @@
+ }
+ #endif
+ 
++static bool zone_scan_usable(const zone_t *zone, uint16_t pos)
++{
++	channel_t ch;
++	return pos < zone->count && channel_read(zone->channels[pos], &ch) && !ch.scan_skip &&
++	       scan_listens(&ch, zone->channels[pos]);
++}
++
+ static bool scan_usable(uint16_t pos, void *ctx)
+ {
+ 	const radio_sm_t *sm = ctx;
+-	channel_t ch;
+-	return pos < sm->zone.count && channel_read(sm->zone.channels[pos], &ch) && !ch.scan_skip &&
+-	       scan_listens(&ch, sm->zone.channels[pos]);
++	return zone_scan_usable(&sm->zone, pos);
+ }
+ 
+ // Dual watch (SCAN_DUAL): the receiver alternates between two channels, dual[0] and dual[1], skip flags ignored. With
+@@ -5230,7 +5235,7 @@
+ 			board.rx2->tune(&t);	// a codeplug edit or a squelch change; the same settings again send nothing
+ 		}
+ 	}
+-	if (!dual_here(sm, sm->dual_sel) && dual_tune(sm, sm->dual_sel, now_ms)) {
++	if (!sm->view.dual_zone_scan && !dual_here(sm, sm->dual_sel) && dual_tune(sm, sm->dual_sel, now_ms)) {
+ 		scan_tuned(&sm->scan, now_ms);
+ 	}
+ 	return true;
+@@ -5261,6 +5266,7 @@
+ 	}
+ 	uint8_t kind = sc->kind;
+ 	if (kind == SCAN_DUAL) {
++		sm->view.dual_zone_scan = false;
+ 		rx2_release(sm);
+ 		dual_busy_set(sm, 0);
+ 	}
+@@ -5300,6 +5306,53 @@
+ 	scan_publish(sm);
+ }
+ 
++#if CONFIG_DUAL_WATCH
++typedef struct {
++	const zone_t *zone;
++	const radio_dual_ref_t *other;
++	uint16_t zone_index;
++} dual_zone_t;
++
++static bool dual_zone_usable(uint16_t pos, void *ctx)
++{
++	const dual_zone_t *scan = ctx;
++	const radio_dual_ref_t *other = scan->other;
++	return (other->vfo || other->zone != scan->zone_index || other->pos != pos) &&
++	       zone_scan_usable(scan->zone, pos);
++}
++
++// Keep both configured channels as the anchors for PTT and for ending the sweep.
++static bool dual_zone_tune(radio_sm_t *sm, uint32_t now_ms)
++{
++	uint8_t sel = sm->dual_sel;
++	const radio_dual_ref_t *selected = &sm->dual[sel];
++	static zone_t buf;	// radio task only, shared across visits
++	const zone_t *zone = &sm->zone;
++	if (sm->view.zone_index != selected->zone) {
++		if (!read_zone(selected->zone, &buf))
++			return false;
++		zone = &buf;
++	}
++	dual_zone_t scan = { zone, &sm->dual[!sel], selected->zone };
++	int pos = scan_next_pos(&sm->scan, zone->count, dual_zone_usable, &scan);
++	channel_t ch;
++	if (pos < 0 || !channel_read(zone->channels[pos], &ch))
++		return false;
++
++	if (dual_here(sm, sm->dual_at))
++		dual_keep_save(sm, sm->dual_at);
++	set_zone(sm, selected->zone, zone);
++	set_channel(sm, (uint16_t)pos, &ch);
++	if (pos == selected->pos)
++		dual_keep_load(sm, sel, sm->dual_at != sel);
++	sm->dual_at = sel;
++	tune(sm, now_ms);
++	return true;
++}
++
++static void dual_zone_scan_set(radio_sm_t *sm, bool on, uint32_t now_ms);
++#endif
++
+ // Move to the next stop. False (and the scan ends) when there is none
+ static bool scan_step(radio_sm_t *sm, uint32_t now_ms)
+ {
+@@ -5311,6 +5364,14 @@
+ 	scan_t *sc = &sm->scan;
+ 	bool same_hold = false;
+ 	if (sc->kind == SCAN_DUAL) {
++#if CONFIG_DUAL_WATCH
++		if (sm->view.dual_zone_scan && (sm->rx2_on || sm->dual_at != sm->dual_sel)) {
++			if (!dual_zone_tune(sm, now_ms)) {
++				dual_zone_scan_set(sm, false, now_ms);
++				return false;
++			}
++		} else
++#endif
+ 		if (!dual_tune(sm, (uint8_t)!sm->dual_at, now_ms)) {
+ 			scan_stop(sm, false, now_ms);
+ 			return false;
+@@ -5369,6 +5430,30 @@
+ 		cfg->delay_ms = sm->set.dual_delay_ms;
+ 	}
+ }
++
++#if CONFIG_DUAL_WATCH
++static void dual_zone_scan_set(radio_sm_t *sm, bool on, uint32_t now_ms)
++{
++	uint8_t sel = sm->dual_sel;
++	on = on && !sm->dual[sel].vfo;
++	if (!dual_here(sm, sel) && !dual_tune(sm, sel, now_ms)) {
++		scan_stop(sm, false, now_ms);
++		return;
++	}
++	sm->dual_peek = false;
++	sm->view.dual_zone_scan = on;
++	sm->view.scan_last_stop = 0;
++	dual_busy_set(sm, 0);
++
++	scan_cfg_t cfg;
++	scan_config(sm, SCAN_DUAL, &cfg);
++	sm->scan.origin_pos = sm->dual[sel].pos;
++	scan_begin(&sm->scan, SCAN_DUAL, &cfg, now_ms);
++	scan_tuned(&sm->scan, now_ms);
++	scan_publish(sm);
++	changed(sm);
++}
++#endif
+ 
+ static void scan_start(radio_sm_t *sm, uint8_t kind, uint32_t lo_hz, uint32_t hi_hz, uint32_t now_ms)
+ {
+@@ -5488,6 +5573,10 @@
+ 		return;
+ 	}
+ 	bool running = dual_running(sm);
++#if CONFIG_DUAL_WATCH
++	bool restart_zone = sm->view.dual_zone_scan &&
++			    (sel != sm->dual_sel || !dual_same(&sm->dual[0], &ref[0]) || !dual_same(&sm->dual[1], &ref[1]));
++#endif
+ 	if (scan_on(sc) && !running) {
+ 		scan_stop(sm, false, now_ms);
+ 	}
+@@ -5510,6 +5599,17 @@
+ 			here = true;
+ 		}
+ 	}
++#if CONFIG_DUAL_WATCH
++	if (sm->view.dual_zone_scan) {
++		if (restart_zone) {
++			dual_zone_scan_set(sm, true, now_ms);
++			if (board.rx2 != NULL && dual_running(sm))
++				rx2_engage(sm, now_ms);
++		}
++		changed(sm);
++		return;
++	}
++#endif
+ 	if (running && here) {
+ #if CONFIG_DUAL_WATCH
+ 		if (board.rx2 != NULL) {
+@@ -5741,10 +5841,15 @@
+ {
+ 	scan_t *sc = &sm->scan;
+ #if CONFIG_DUAL_WATCH
+-	if (sc->kind == SCAN_DUAL && board.rx2 != NULL && rx2_service(sm, now_ms)) {
+-		scan_publish(sm);
+-		return;
+-	}
++	if (sc->kind == SCAN_DUAL && board.rx2 != NULL) {
++		uint32_t steps = sc->steps;
++		bool both = rx2_service(sm, now_ms);
++		if (both && (!sm->view.dual_zone_scan || steps != sc->steps)) {
++			scan_publish(sm);
++			return;
++		}
++	}
++	bool selected_sweep = sm->view.dual_zone_scan && sm->dual_at == sm->dual_sel;
+ #if CONFIG_APRS_RX
+ 	// This applies to normal visits and to a peek during the other channel's reply window.
+ 	aprs_rx_packet_t packet = aprs_dual_packet(sm, now_ms);
+@@ -5758,7 +5863,7 @@
+ 		return;
+ 	}
+ #endif
+-	if (sc->kind == SCAN_DUAL && dual_wait_service(sm, st, now_ms)) {
++	if (sc->kind == SCAN_DUAL && !sm->view.dual_zone_scan && dual_wait_service(sm, st, now_ms)) {
+ 		scan_publish(sm);
+ 		return;
+ 	}
+@@ -5814,6 +5919,18 @@
+ 	{
+ 		active = sm->view.state == RS_RX && (sm->view.squelch != 0 || carrier);
+ 	}
++#if CONFIG_DUAL_WATCH
++	if (sm->view.dual_zone_scan) {
++		// The watched channel keeps its full dwell. Use the conservative DMR dwell on sweep channels.
++		uint16_t dwell = selected_sweep ? sm->set.zone_scan_dwell_ms : sm->set.scan_dwell_ms;
++		uint16_t minimum = selected_sweep ? (dmr ? RADIO_SCAN_DMR_FALLBACK_MS : sc->cfg.settle_ms) :
++				   RADIO_SCAN_DUAL_MIN_DWELL_MS;
++		sc->cfg.dwell_ms = dwell < minimum ? minimum : dwell;
++		sc->cfg.delay_ms = selected_sweep ? sm->set.scan_delay_ms : sm->set.dual_delay_ms;
++		if (rejected)
++			sc->heard = false;
++	}
++#endif
+ 	if (sc->kind != SCAN_DUAL) {
+ 		// A rejected call's earlier carrier must not keep the scanner probing this stop.
+ 		if (rejected)
+@@ -5853,6 +5970,10 @@
+ 	uint8_t was = sc->phase;
+ 	bool returning = sc->returning_from_peek;
+ 	uint8_t resume = sc->cfg.resume;
++#if CONFIG_DUAL_WATCH
++	if (selected_sweep)
++		sc->cfg.resume = sm->set.scan_resume;
++#endif
+ 	// A priority call holds after carrier drop unless the user chose to stop on a signal.
+ 	if (sc->watch && sm->view.zone_pos == sc->priority_pos && resume != SCAN_RESUME_STOP)
+ 		sc->cfg.resume = SCAN_RESUME_CARRIER;
+@@ -5863,13 +5984,23 @@
+ 		scan_step(sm, now_ms);
+ 		return;
+ 	case SCAN_ACT_STOP:
++#if CONFIG_DUAL_WATCH
++		if (sm->view.dual_zone_scan) {
++			dual_zone_scan_set(sm, false, now_ms);
++			return;
++		}
++#endif
+ 		scan_stop(sm, false, now_ms);
+ 		break;
+ 	default:
+ 		break;
+ 	}
+ 	if (!returning && sc->phase == SCAN_PH_HOLD && was != SCAN_PH_HOLD && was != SCAN_PH_RESUME) {
+-		if (sc->kind == SCAN_ZONE)
++		if (sc->kind == SCAN_ZONE
++#if CONFIG_DUAL_WATCH
++		    || selected_sweep
++#endif
++		    )
+ 			sm->view.scan_last_stop = RADIO_SCAN_ZONE_STOP | sm->view.zone_pos;
+ 		else if (sc->kind == SCAN_VFO)
+ 			sm->view.scan_last_stop = sm->view.ch.rx_hz;
+@@ -5883,6 +6014,12 @@
+ // view counts it so the UI knows it was asked for and doesn't start the watch again
+ static void scan_stop_asked(radio_sm_t *sm, bool cancel, uint32_t now_ms)
+ {
++#if CONFIG_DUAL_WATCH
++	if (sm->view.dual_zone_scan) {
++		dual_zone_scan_set(sm, false, now_ms);
++		return;
++	}
++#endif
+ 	if (dual_running(sm)) {
+ 		cancel = true;
+ 		sm->view.dual_stops++;
+@@ -5907,6 +6044,12 @@
+ 		scan_stop_asked(sm, true, now_ms);
+ 		break;
+ 	case RSCAN_ZONE:
++#if CONFIG_DUAL_WATCH
++		if (dual_running(sm)) {
++			dual_zone_scan_set(sm, true, now_ms);
++			break;
++		}
++#endif
+ 		scan_start(sm, SCAN_ZONE, 0, 0, now_ms);
+ 		break;
+ 	case RSCAN_VFO:
+@@ -5922,6 +6065,12 @@
+ 		break;
+ 	}
+ 	case RSCAN_TOGGLE:
++#if CONFIG_DUAL_WATCH
++		if (dual_running(sm) && !sm->dual[sm->dual_sel].vfo) {
++			dual_zone_scan_set(sm, !sm->view.dual_zone_scan, now_ms);
++			break;
++		}
++#endif
+ 		if (scan_on(&sm->scan)) {
+ 			scan_stop_asked(sm, false, now_ms);
+ 		} else {
+@@ -5930,10 +6079,11 @@
+ 		break;
+ 	case RSCAN_NUISANCE:
+ 	case RSCAN_NUISANCE_AT: {
+-		if (!scan_on(&sm->scan) || dual_running(sm))
++		if (!scan_on(&sm->scan) || (dual_running(sm) && !sm->view.dual_zone_scan))
+ 			break;
+ 		bool vfo = sm->scan.kind == SCAN_VFO;
+-		uint32_t current = vfo ? sm->view.ch.rx_hz : RADIO_SCAN_ZONE_STOP | sm->view.zone_pos;
++		bool watched = sm->view.dual_zone_scan && sm->dual_at != sm->dual_sel;
++		uint32_t current = watched ? 0 : vfo ? sm->view.ch.rx_hz : RADIO_SCAN_ZONE_STOP | sm->view.zone_pos;
+ 		uint32_t target = req->arg == RSCAN_NUISANCE ? current : req->arg2;
+ 		if (!target || vfo == ((target & RADIO_SCAN_ZONE_STOP) != 0))
+ 			break;
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1131,9 +1131,13 @@
+ 
+ void ui_scan_toggle(void)
+ {
++	bool band = view->vfo;
+ #if CONFIG_DUAL_WATCH
+-	if (ui_st.dual.on)	// dual watch is a kind of scan to the radio: a zone scan takes its place
+-		ui_dual_stop();
++	if (ui_st.dual.on) {
++		band = ui_st.dual.pane[ui_st.dual.sel].vfo;
++		if (band)
++			ui_dual_stop();	// a band scan uses the main VFO
++	}
+ #endif
+ 	bool on = !ui_st.scanning;
+ 	if (!ui_svc_scan(on)) {
+@@ -1141,7 +1145,7 @@
+ 		return;
+ 	}
+ 	ui_st.scanning = on;
+-	ui_toast(!on ? TR(SCAN_TOAST_STOPPED, "Scan stopped") : view->vfo ?
++	ui_toast(!on ? TR(SCAN_TOAST_STOPPED, "Scan stopped") : band ?
+ 		TR(SCAN_TOAST_SCANNING_BAND, "Scanning RX bands") : TR(SCAN_TOAST_SCANNING_ZONE, "Scanning this zone"));
+ }
+ 
+@@ -3415,7 +3419,7 @@
+ 		ui_st.unread = unread;
+ 		dirty = true;
+ 	}
+-	bool scanning = v->scan != 0 && v->scan != 3;	// 3: dual watch, which Home shows on its own (ui_dual.c)
++	bool scanning = v->dual_zone_scan || (v->scan != 0 && v->scan != 3);
+ #if CONFIG_DUAL_WATCH
+ 	if (ui_dual_tick(v, now_ms))
+ 		dirty = true;
+diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
+--- a/core/ui/ui_dual.c
++++ b/core/ui/ui_dual.c
+@@ -191,6 +191,9 @@
+ 	for (uint8_t i = 0; i < 2; i++)
+ 		if (ref_same(&ref[i], &here))
+ 			return i;
++	uint8_t sel = dual()->sel;
++	if (v->dual_zone_scan && !here.vfo && !ref[sel].vfo && here.zone == ref[sel].zone)
++		return sel;
+ 	return UI_DUAL_NONE;
+ }
+ 
+@@ -1262,7 +1265,7 @@
+ 		ui_dual_rx_t *x = &r[i];
+ 		if (p->rx && !x->active) {
+ 			call_ended(d, i, now);
+-			if (d->talk_back && i != d->sel && v->state != RS_TX)
++			if (d->talk_back && !v->dual_zone_scan && i != d->sel && v->state != RS_TX)
+ 				talk_back(d, i, now);
+ 		}
+ 		if (x->active) {
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -62,6 +62,10 @@
+   channels marked "zone skip" in the codeplug. FM, DMR, P25, NXDN and YSF channels mix freely: each stop tunes the
+   channel as a channel change would (P25, NXDN, YSF: the engine starts there). Left out: parked channels, P25 trunked
+   channels, NXDN channels at a rate the board can't receive, and YSF channels at a deviation the board can't receive ([p25.md](p25.md) 7.1, [nxdn.md](nxdn.md) 6.4, [ysf.md](ysf.md) 8).
++- **Zone scan in Dual Watch** sweeps the selected memory pane's zone and keeps the other on its configured channel.
++  A single receiver visits that channel between sweep stops. On supported channels a second receiver watches it while
++  the main receiver sweeps. Selecting a memory pane restarts the sweep in its zone. Stopping the sweep restores the
++  configured pair. PTT uses the selected pane's configured channel.
+ - **VFO scan** steps through all active receive bands and wraps. Without saved limits, its bounds are the lowest
+   and highest active `board.bands` frequencies. Receive-only entries participate; gaps between entries do not.
+   **Tools > Scan > Scan low** and **Scan high** accept a narrower range. Both ends must be valid receive frequencies
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -248,8 +248,11 @@
+ | **VFO** | The selected channel to the VFO, and back |
+ | **Back**, twice | Stops, staying on the selected channel |
+ 
+-Starting dual watch stops a zone scan. With **Large text** on (Settings > Display) Home shows one line per channel, the selected one
+-marked with an arrow.
++With Dual Watch active, use **Tools > Scan** or the Scan key to sweep the selected pane's zone while watching the
++channel on the other pane. Select A or B to move the sweep to that pane's zone. Press Scan again to return to watching
++the two configured channels. PTT uses the selected pane's configured channel.
++
++With **Large text** on (Settings > Display), Home shows one line per channel, with an arrow on the selected pane.
+ 
+ [Design and layouts for every display](../ux/dual-watch.md)
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4551,6 +4551,43 @@
+ 	CHECK(ui_svc_dual(pair, 0));		// a request saves the position
+ 	boot();
+ 	CHECK(!sm.view.vfo && sm.view.zone_index == 0 && sm.view.zone_pos == 0);
++}
++
++static void test_dual_zone_scan(void)
++{
++	setup_codeplug();
++	// Ensure each zone has two eligible stops and a skipped channel in B.
++	zones[2].channels[2] = 6;
++	zones[2].count = 3;
++	chans[6].scan_skip = true;
++	start();
++	req(RREQ_ZONE_POS, 0);
++	const ui_dual_ref_t pair[2] = { { false, 0, 0 }, { false, 2, 0 } };
++	CHECK(ui_svc_dual(pair, 1));
++	rx_signal(127, false);
++	CHECK(ui_svc_scan(true) && sm.view.scan == SCAN_DUAL && sm.view.dual_zone_scan);
++	bool watched_a = false, scanned_b = false;
++	for (int i = 0; i < 160; i++) {
++		poll_for(RADIO_POLL_MS);
++		CHECK(sm.view.scan == SCAN_DUAL && sm.view.dual_zone_scan && sm.dual_sel == 1);
++		CHECK(sm.view.zone_index == 2 || (sm.view.zone_index == 0 && sm.view.zone_pos == 0));
++		CHECK(sm.view.zone_index != 2 || sm.view.zone_pos != 2);
++		watched_a |= sm.view.zone_index == 0;
++		scanned_b |= sm.view.zone_index == 2 && sm.view.zone_pos == 1;
++	}
++	CHECK(watched_a && scanned_b);
++	CHECK(ui_svc_dual(pair, 0) && sm.view.dual_zone_scan && sm.dual_sel == 0);
++	bool scanned_a = false, watched_b = false;
++	for (int i = 0; i < 160; i++) {
++		poll_for(RADIO_POLL_MS);
++		CHECK(sm.view.scan == SCAN_DUAL && sm.view.dual_zone_scan && sm.dual_sel == 0);
++		CHECK(sm.view.zone_index == 0 || (sm.view.zone_index == 2 && sm.view.zone_pos == 0));
++		scanned_a |= sm.view.zone_index == 0 && sm.view.zone_pos != 0;
++		watched_b |= sm.view.zone_index == 2;
++	}
++	CHECK(scanned_a && watched_b);
++	CHECK(ui_svc_scan(false) && sm.view.scan == SCAN_DUAL && !sm.view.dual_zone_scan);
++	CHECK(sm.dual[0].zone == 0 && sm.dual[0].pos == 0 && sm.dual[1].zone == 2 && sm.dual[1].pos == 0);
+ }
+ 
+ // Two VFOs: dual watch gives each channel its own; each keeps its frequency, both come back at power on, and Copy to
+@@ -14365,6 +14402,7 @@
+ 	test_position();
+ #if CONFIG_DUAL_WATCH
+ 	test_ui_dual();
++	test_dual_zone_scan();
+ 	test_dual_two_vfos();
+ #endif
+ 	test_ui_settings();
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -3042,6 +3042,18 @@
+ 	}
+ 	CHECK(!moved && hw.rx_calls == rx && sm.view.scan == SCAN_DUAL);
+ 	CHECK(r2.tunes == 1);		// sent again every 2 s, but nothing changed
++
++	// Sweep the selected zone while the second receiver keeps its channel.
++	req(RREQ_SCAN, RSCAN_TOGGLE);
++	CHECK(sm.view.dual_zone_scan && sm.view.rx2);
++	for (int i = 0; i < 50; i++) {
++		run(25);
++		moved |= !on_ref(home);
++		CHECK(sm.view.dual_zone_scan && sm.view.rx2 && sm.dual_at == 0 && !on_ref(tone));
++	}
++	CHECK(moved && r2.tunes == 1 && r2.t.rx_hz == 146940000);
++	req(RREQ_SCAN, RSCAN_STOP);
++	CHECK(sm.view.scan == SCAN_DUAL && !sm.view.dual_zone_scan && sm.view.rx2 && on_ref(home));
+ 
+ 	// Audio: the second receiver has the speaker while the selected channel is quiet; a signal there takes it
+ 	r2.active = true;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2604,7 +2604,10 @@
+ }
+ bool ui_svc_scan(bool on)
+ {
+-	view.scan = on ? (view.vfo ? 2 : 1) : 0;	// scan_kind_t: zone, VFO
++	if (view.scan == 3)
++		view.dual_zone_scan = on;
++	else
++		view.scan = on ? (view.vfo ? 2 : 1) : 0;	// scan_kind_t: zone, VFO
+ 	view.scan_last_stop = 0;
+ 	changed();
+ 	return true;
+@@ -2712,6 +2715,7 @@
+ 		if (view.scan == 3)
+ 			sim_tune(sim_sel);	// the radio stops on the selected channel
+ 		view.scan = 0;
++		view.dual_zone_scan = false;
+ 		sim_keep_ok[0] = sim_keep_ok[1] = false;
+ 		changed();
+ 		return true;
+@@ -2730,6 +2734,8 @@
+ 	sim_dual[1] = ref[1];
+ 	sim_sel = sel;
+ 	view.dual_sel = sel;
++	if (ref[sel].vfo)
++		view.dual_zone_scan = false;
+ 	// As the radio core: the receiver stays where it is when that is one of the two (a new selection alone never
+ 	// retunes), else it tunes the selected one
+ 	ui_dual_ref_t here = { view.vfo, view.zone_index, view.vfo ? view.vfo_index : view.zone_pos };
+@@ -3455,7 +3461,7 @@
+ 	else if (strcmp(key, "text") == 0) snprintf(got, sizeof got, "%s", sim_rec.last_text);
+ 	else if (strcmp(key, "aprs_to") == 0) snprintf(got, sizeof got, "%s", sim_rec.last_aprs_to);
+ 	else if (strcmp(key, "aprs_flags") == 0) snprintf(got, sizeof got, "%u", sim_rec.last_aprs_flags);
+-	else if (strcmp(key, "scanning") == 0) snprintf(got, sizeof got, "%u", view.scan != 0 && view.scan != 3);
++	else if (strcmp(key, "scanning") == 0) snprintf(got, sizeof got, "%u", view.dual_zone_scan || (view.scan != 0 && view.scan != 3));
+ #if CONFIG_DUAL_WATCH
+ 	else if (strcmp(key, "dual") == 0) snprintf(got, sizeof got, "%u", ui_st.dual.on && view.scan == 3);
+ 	else if (strcmp(key, "dualtxlock") == 0) snprintf(got, sizeof got, "%u%u",
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -413,7 +413,9 @@
+ 	{ "11 dual watch, two receivers: talk on B", "receivers:2 quick 7 ctx 3 5 ok rxb:9997777,3100,g wait:300 rxbend",
+ 	  "ctx 1", "dual=1 sel=B last=B uipos=5", 2, false },
+ 	{ "11 dual watch: long SK2", "quick 7 ctx 3 5 ok back back", "long:user2", "dual=1 sel=A bpos=5", 1, false },
+-	{ "11 dual watch: Tools > Scan, a zone scan instead", "quick 7 ctx 3 5 ok", "ok 6 1 1", "dual=0 scanning=1", 4, false },
++	{ "11 dual watch: Tools > Scan preserves both panes", "quick 7 ctx 3 5 ok", "ok 6 1 1", "dual=1 scanning=1", 4, false },
++	{ "11 dual watch: stopping a zone scan preserves both panes", "quick 7 ctx 3 5 ok ok 6 1 1",
++	  "ok 6 1 1", "dual=1 scanning=0", 4, false },
+ 	{ "11 dual watch: the last B after power off", "quick 7 ctx 3 5 ok back back reboot", "quick 7", "dual=1 sel=A bpos=5",
+ 	  2, false },
+ 	// Settings > Advanced > Hardware (last row): OK steps a choice without storing ("*"), holding OK stores it
