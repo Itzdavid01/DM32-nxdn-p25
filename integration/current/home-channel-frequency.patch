@@ -451,14 +451,10 @@ diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
 index 297c362..09d5c49 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
-@@ -513,6 +513,7 @@ typedef enum {
- 	UI_SET_DIGITAL_BASS, UI_SET_DIGITAL_TREBLE,
- 	UI_SET_DSTAR_TX_EQ,
+@@ -515,2 +515,3 @@ typedef enum {
  	UI_SET_POS_YSF_CALLS,
 +	UI_SET_HOME_CHANNEL_FREQ,
  	UI_SET_COUNT
- } ui_setting_t;
- 
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
 index 2db1d81..4c0b0d7 100644
 --- a/core/ui/ui_svc_storage.c
@@ -487,18 +483,13 @@ index 2db1d81..4c0b0d7 100644
  	case UI_SET_DMR_REPLAY:
  		return (value == 0 || ui_svc_view.dmr.codec) &&
 diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
-index 9d1e7b8..234487b 100644
+index 9d1e7b8..d61040e 100644
 --- a/docs/spec/settings-store.md
 +++ b/docs/spec/settings-store.md
-@@ -175,7 +175,7 @@ callsign. The own DMR ID is always the codeplug's.
- | scan limits and LEDs | Page 1 appends `rs_led_mode` (default, scan amber, off) and both optional VFO limits in Hz. Zero keeps the original indicators and scans the entire current band. |
- | VFO DMR privacy | Page 1 appends the Basic/Enhanced type for each VFO. Older saves use the legacy selection. |
- | D-STAR TX tone | Page 1 reuses `reserved_fm_mdc` as `dstar_tx_eq`: 0 Normal, 1 Low cut, 2 Bright. Zero in older records and unknown values use Normal. The field stays present without D-STAR; its size and every following offset are unchanged. |
--| Home appearance | Page 1 uses two reserved bytes after `rs_permit_style` for `home_flags` (zone hidden, compact dual watch, and channel number hidden during zone scan) and `home_text_color` (a palette index). An older record keeps the original appearance. |
-+| Home appearance | Page 1 uses two reserved bytes after `rs_permit_style` for `home_flags` (zone hidden, compact dual watch, channel number hidden during zone scan, and bit 4 to hide memory channel frequencies) and `home_text_color` (a palette index). An older record keeps the original appearance. |
+@@ -179,2 +179,3 @@ callsign. The own DMR ID is always the codeplug's.
  | Black/orange theme | `home_flags` bit 3 selects theme 4. The original theme byte keeps its two palette bits and the crash-contact bits above them; theme 4 stores Dark in the original palette bits so older firmware has a valid fallback. `settings_theme()` and `settings_set_theme()` handle both parts. The layout and existing field offsets do not change. |
++| Channel frequency | `home_flags` bit 4 hides memory channel frequencies on Home. With the bit clear, frequencies are shown. |
  | Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. |
- | talk permit style | The appended `rs_permit_style` byte lets the owner pick a chirp or three beeps across modes. Zero keeps each mode's original behavior. The existing flags still store talk-permit enable and FM roger beep. |
 diff --git a/docs/spec/ui.md b/docs/spec/ui.md
 index bd18594..215fd67 100644
 --- a/docs/spec/ui.md
