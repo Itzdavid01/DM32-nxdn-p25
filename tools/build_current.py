@@ -427,6 +427,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-zone-scan.patch', cwd=tree)
 	# The graphics tests link radio_am.c, which now calls radio_bcast_band
 	run('git', 'apply', '--binary', PATCH_DIR / 'vfo-am-rx-gfx-link.patch', cwd=tree)
+	# AUTO acquisition and the adaptive empty-stop path shared by VFO and zone scans
+	run('git', 'apply', '--binary', PATCH_DIR / 'auto-scan-acquisition.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
