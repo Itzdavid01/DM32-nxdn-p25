@@ -429,6 +429,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'vfo-am-rx-gfx-link.patch', cwd=tree)
 	# AUTO acquisition and the adaptive empty-stop path shared by VFO and zone scans
 	run('git', 'apply', '--binary', PATCH_DIR / 'auto-scan-acquisition.patch', cwd=tree)
+	# DM32's hardware-assisted FM frequency and tone capture
+	run('git', 'apply', '--binary', PATCH_DIR / 'frequency-copy.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
