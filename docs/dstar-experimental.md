@@ -21,16 +21,25 @@ filter response still require measurements on hardware.
 
 ### Gaussian transmit waveform
 
-With D-STAR enabled, the firmware sends the 4800-symbol/s stream through the
-HR_C7000 FM sample RAM with BT 0.45 Gaussian pulse shaping. This slows the
-frequency transitions and limits spectral spread from the 8 kHz sample path.
-The pulse has unity DC gain and leaves the calibrated two-point modulator
-setting for a nominal ±1.2 kHz settled deviation. The FM voice filter and
-pre-emphasis are bypassed. The receiver tests cover BT 0.45 and BT 0.50
-signals. Occupied bandwidth and interoperability on physical radios still
-need measurement. Build with
-`MAKEFLAGS=CONFIG_DSTAR_TX_GMSK=n python3 tools/build_current.py --tree build/dstar-rrc`
-to compare with the modem's original DMR pulse filter.
+With D-STAR enabled, the DM32 sends the 4800-symbol/s stream through the
+HR_C7000 FM sample RAM. The 8 kHz polyphase BT 0.45 shaper includes a five-tap
+FIR with near-unity DC gain to reduce transition overshoot. The firmware folds
+the FIR into the pulse table so it does not need a second sample history in the
+interrupt. The nominal ±1.2 kHz setting uses the existing two-point modulation
+calibration. The FM voice filter and pre-emphasis are bypassed.
+
+The equalizer was selected using two off-air DM32 transmissions and tested
+against a third transmission held out of the fit. A separate IC-705 recording
+had a 5.00 kHz occupied bandwidth at 99%. The held-out DM32 waveform narrowed
+from about 10.1 to 5.0 kHz in a linear replay model. The model applies the
+predistortion by convolution through the measured response and remodulates
+the discriminator waveform. This predicts the effect of linear distortion.
+It cannot establish the transmitter's new occupied bandwidth or correct
+nonlinear or receiver-overload effects. The model carries the D-STAR header
+and periodic frame syncs. Confirm RF bandwidth and voice on a physical radio.
+
+Build with `MAKEFLAGS=CONFIG_DSTAR_TX_GMSK=n python3 tools/build_current.py
+--tree build/dstar-rrc` to compare with the modem's original DMR pulse filter.
 
 For a bench comparison, record DM32 and Icom IQ at the same tuned frequency,
 receiver bandwidth and gain. Compare carrier offset, symbol deviation and
