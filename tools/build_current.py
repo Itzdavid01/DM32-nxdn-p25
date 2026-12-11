@@ -525,7 +525,8 @@ def main():
 		version += '-p25p2'
 		p25_phase2_options = ('CONFIG_P25=y', 'CONFIG_P25_TRUNK=y', 'CONFIG_DMR_REPLAY=n', 'CONFIG_AIR_RAW=n')
 	if args.dstar_tx_gmsk:
-		version += '-dstar-gmsk'
+		# The CPS firmware-version field carries at most 15 characters.
+		version = version[:7] + '-p2gmsk' if args.p25_phase2 else version + '-gmsk'
 	# Reserve more main RAM for the private D-STAR build while keeping the host link and APRS enabled.
 	dstar_options = ('CONFIG_NET_HTTP=n', 'CONFIG_SFR=n') if dstar or 'satellite' in args.with_modules or args.p25_phase2 else ()
 	variant = ('VARIANT=' + args.variant,) if args.variant != 'full' else ()
