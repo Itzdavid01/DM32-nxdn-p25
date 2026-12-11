@@ -25,6 +25,10 @@ ID. The profile is a JSON object keyed by board name, with a list of entries con
 the uplink modulation and power envelope. The radio checks the profile against the granted frequency, power level
 and factory calibration before opening the transmit path. Field interoperability remains experimental.
 
+During acquisition the receiver checks the cadence of synchronization headers across several burst pairs.
+It can lock when one S-ISCH per pair is lost. The following information-bearing header still identifies
+the slot, and the voice path still checks the group and encryption state before playing audio.
+
 ## Initial modem assessment
 
 Phase 2 needs these two waveforms:
