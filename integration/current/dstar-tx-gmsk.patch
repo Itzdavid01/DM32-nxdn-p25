@@ -6,7 +6,7 @@ index 1114f63..c23bea7 100644
  CONFIG_DSTAR ?= n
  # Selectable transmit microphone tone shaping before the D-STAR encoder; Normal bypasses it.
  CONFIG_DSTAR_TX_EQ ?= $(CONFIG_DSTAR)
-+CONFIG_DSTAR_TX_GMSK ?= n
++CONFIG_DSTAR_TX_GMSK ?= $(CONFIG_DSTAR)
  # Derived, never set by hand (a command line or a board's config.mk that sets one stops the build): AIR the air
  # interface, on with an air-framed mode (P25, NXDN, YSF); IMBE is the P25 voice decoder and MBE also provides M17 DSP.
  $(foreach f,AIR IMBE MBE,$(if $(filter-out undefined,$(origin CONFIG_$(f))),$(error CONFIG_$(f) is derived from CONFIG_P25, \
@@ -95,12 +95,19 @@ index 136dd85..0484ec1 100644
  	uint32_t f = AIR_FIT_TX;
  	if (p->sym_rate == 2400u) {
  		f |= AIR_FIT_RATE_DOUBLED | AIR_FIT_SHAPE_APPROX;	// the pulse filter is the 4800 one
+@@ -130,4 +150,5 @@
+ // The chip from DMR to the copy set-up: the FM receive path on the RF chip's DMR output, band-pass and playback off
+-static AIR_ISR void copy_on(hrc7000_air_t *a)
++// This runs after unkeying. Keeping it in flash leaves SRAM for the time-critical slot handlers.
++static __attribute__((noinline)) void copy_on(hrc7000_air_t *a)
+ {
+ 	if (!a->chip_saved) {
 @@ -250,6 +271,22 @@ static AIR_ISR void write_half(hrc7000_air_t *a, const air_tx_chunk_t *c)
  	a->st.tx_slots++;
  }
  
 +#if CONFIG_DSTAR_TX_GMSK
-+static void gmsk_stop(hrc7000_air_t *a)
++static __attribute__((noinline)) void gmsk_stop(hrc7000_air_t *a)
 +{
 +	w(a, C7_FM_PTT, 0);
 +	w(a, C7_SYS_INTERP_MASK, a->gmsk.mask);
@@ -210,7 +217,7 @@ index 136dd85..0484ec1 100644
 +	}
 +}
 +
-+static void gmsk_boundary(hrc7000_air_t *a, uint32_t t)
++static __attribute__((noinline)) void gmsk_boundary(hrc7000_air_t *a, uint32_t t)
 +{
 +	uint8_t active = r(a, C7_FM_ADDR_SW) & 3u;
 +	if (active != 1 && active != 2) {
