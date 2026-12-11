@@ -525,7 +525,7 @@ index 7ed09c3..f6b193e 100644
  	if (strcmp(t, "scrambler-key") == 0) {
  		sim_scrambler_key = true;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 335c08a..37675cb 100644
+index 335c08a..068f937 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -141,7 +141,11 @@ static const flow_t flows[] = {
@@ -568,53 +568,3 @@ index 335c08a..37675cb 100644
  	{ "K NXDN monitor shows a stored talkgroup name and the RAN",
  	  "nxdn dlmode:nxdn mon wait:4000", "nxdnrx:22,3100 airdst:Dispatch",
  	  "shows=RAN_22_TG_Dispatch", 0, false },
-@@ -3097,6 +3114,33 @@ static void scan_and_dv_checks(void)
- 	(void)err;
- }
- 
-+#if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
-+// Leaving the Pink style for another takes the theme's colors at once (ui_layout_init applies the theme again): the
-+// RadioFoundry style's Dark theme, not Pink's rose paper; back to Pink takes the rose again
-+static void style_palette_checks(void)
-+{
-+	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
-+	ui_svc_setting_set(UI_SET_THEME, UI_THEME_DARK);
-+	ui_apply_setting(UI_SET_THEME, UI_THEME_DARK);
-+	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_PINK);
-+	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_PINK);
-+	color_t pink = ui_col.bg;
-+	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_RADIOFOUNDRY);
-+	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_RADIOFOUNDRY);
-+	if (ui_col.bg != RGB565(0, 0, 0) || ui_col.fg != RGB565(255, 255, 255)) {
-+		printf("FAIL RadioFoundry style after Pink: dark theme colors (bg %04x fg %04x)\n", (unsigned)ui_col.bg,
-+		       (unsigned)ui_col.fg);
-+		fails++;
-+	}
-+	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_PINK);
-+	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_PINK);
-+	if (ui_col.bg != pink || pink == RGB565(0, 0, 0)) {
-+		printf("FAIL Pink style again: its own paper (bg %04x)\n", (unsigned)ui_col.bg);
-+		fails++;
-+	}
-+}
-+#endif
-+
- #if CONFIG_HOTSPOT_M17 && CONFIG_UI_KAWAII && CONFIG_UI_COLOR
- // The M17 hotspot screen is the shared hotspot screen in every visual style: the mode word M17 in the strip, the last
- // call's CAN and call signs, nothing of DMR's (Factory Classic changes only the strip's icons)
-@@ -3133,6 +3177,7 @@ int main(int argc, char **argv)
- 	factory_digital_checks();
- 	factory_wiresx_checks();
- 	factory_dual_zone_checks();
-+	style_palette_checks();
- #if CONFIG_HOTSPOT_M17
- 	hotspot_m17_style_checks();
- #endif
-@@ -3159,6 +3204,7 @@ int main(int argc, char **argv)
- 	centered_home_checks();
- 	factory_classic_checks();
- 	factory_menu_icon_checks();
-+	style_palette_checks();
- #if CONFIG_HOTSPOT_M17
- 	hotspot_m17_style_checks();
- #endif
