@@ -1,0 +1,80 @@
+diff --git a/core/debuglink/debuglink.h b/core/debuglink/debuglink.h
+index 2275202..7f74f55 100644
+--- a/core/debuglink/debuglink.h
++++ b/core/debuglink/debuglink.h
+@@ -115,6 +115,7 @@ enum {
+ 	DL_OP_P25 = 42,
+ 	DL_OP_NXDN = 43,
+ 	DL_OP_YSF = 44,
++	DL_OP_TALKAROUND = 100,	// numbered well above upstream's ops so an update does not collide
+ };
+ uint8_t debuglink_radio_feature_op(uint8_t op, const uint8_t *args, uint16_t len);
+ // After a reply: the host port's reattach a PA key run asked for (PA_KEYRUN_FLAG_REATTACH); else a no-op
+@@ -126,7 +127,7 @@ static inline bool debuglink_is_feature_op(uint8_t op)
+ 	       op == DL_OP_DMR_FIELDS || op == DL_OP_VFO_COPY || op == DL_OP_VOICE_TEST || op == DL_OP_DTMF ||
+ 	       op == DL_OP_TX_LIMIT || op == DL_OP_TX_DRIVE || op == DL_OP_PA_KEYUP || op == DL_OP_VFO_SFR ||
+ 	       op == DL_OP_PA_SWEEP || op == DL_OP_PA_KEYRUN || op == DL_OP_VOICE_CAPTURE ||
+-	       op == DL_OP_P25 || op == DL_OP_NXDN || op == DL_OP_YSF;
++	       op == DL_OP_P25 || op == DL_OP_NXDN || op == DL_OP_YSF || op == DL_OP_TALKAROUND;
+ }
+ // VERSION's codec= (hal_vocoder_id; the name the host tests use)
+ static inline const char *debuglink_codec_id(const hal_vocoder_t *v)
+diff --git a/core/debuglink/debuglink_view.c b/core/debuglink/debuglink_view.c
+index cfd3fad..4562d7e 100644
+--- a/core/debuglink/debuglink_view.c
++++ b/core/debuglink/debuglink_view.c
+@@ -121,6 +121,9 @@ static void core_section(const radio_view_t *v, dl_text_t *t)
+ 	dl_text_kv_str(t, "channel_name", v->ch.name);
+ 	dl_text(t, "rx_hz=%u\ntx_hz=%u\n", (unsigned)v->ch.rx_hz, (unsigned)v->ch.tx_hz);
+ 	dl_text(t, "power=%u\n", v->power);
++#if CONFIG_TALKAROUND
++	dl_text(t, "talkaround=%u\n", v->talkaround);
++#endif
+ 	dl_text_kv_str(t, "power_name", pw);
+ 	dl_text(t, "power_count=%u\n", board.power_count);
+ 	// Every level's name at the channel's transmit frequency (per band), so a host picks a level by its power
+diff --git a/core/debuglink/debuglink_view_radio.c b/core/debuglink/debuglink_view_radio.c
+index 32696f2..1232692 100644
+--- a/core/debuglink/debuglink_view_radio.c
++++ b/core/debuglink/debuglink_view_radio.c
+@@ -425,6 +425,17 @@ uint8_t debuglink_radio_feature_op(uint8_t op, const uint8_t *a, uint16_t len)
+ 		return DL_ST_OK;
+ #else
+ 		return DL_ST_UNAVAILABLE;
++#endif
++	case DL_OP_TALKAROUND:
++		// on u8: transmit on the receive frequency of a split FM or DMR channel or VFO; the radio core refuses the rest
++		if (len < 1 || a[0] > 1) {
++			return DL_ST_BAD_ARG;
++		}
++#if CONFIG_TALKAROUND
++		radio_req_talkaround(a[0] != 0);
++		return DL_ST_OK;
++#else
++		return DL_ST_UNAVAILABLE;
+ #endif
+ 	case DL_OP_P25: {
+ 		// The P25 settings (radio_p25_settings_t, RAM only; docs/spec/debuglink.md 3.8): u16 rx_nac, u16 tx_nac,
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index 773ed74..3cf01dc 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -439,6 +439,7 @@ At most one per 20 ms (busy otherwise; the radio core's queue holds 16).
+ | 42 | rx_nac u16, tx_nac u16, rx_tgid u16, talkaround u8, flags u8, tx_dst u32, unit_id u32 | the P25 settings ([p25.md](p25.md) 7.2), RAM only, for the VFO and a mode changed for now (a stored P25 channel runs on its own parameters, and takes only `unit_id` from here): NACs 0 to 0xFFF (`rx_nac` 0xF7E takes every NAC), `rx_tgid` 0 plays every call, talkaround 0 auto, 1 on, 2 off, flags bit 0: PTT calls the unit `tx_dst` (24 bits), else the talk group `tx_dst` (16 bits), `unit_id` 0 = the radio's DMR ID. The engine takes them at once, or when a transmission ends; read the `p25` view. BAD_ARG out of range, UNAVAILABLE without `CONFIG_P25`. `rfoundry_debug.py radio p25 [nac=N] [rx_nac=N] [tx_nac=N] [rx_tgid=N] [talkaround=auto\|on\|off] [tg=N\|unit=N] [unit_id=N]` changes only the fields given |
+ | 43 | flags u8, rx_ran u8, tx_ran u8, rx_gid u16, unit_id u16, tx_dst u16 | the NXDN settings ([nxdn.md](nxdn.md) 6.2), RAM only, for the VFO and a channel in NXDN for now (a stored NXDN channel runs on its own): flags bit 0 9600 bit/s (else 4800), bit 1 PTT calls the unit `tx_dst` (else the group `tx_dst`), bit 2 emergency calls; `rx_ran` 0 takes every RAN, `tx_ran` 0 to 63, `rx_gid` 0 plays every call of the RAN, else only that group and calls to `unit_id`, `unit_id` 1 to 65519. The engine takes them at once, or when a transmission ends; a new rate starts it over. Read the `nxdn` view. BAD_ARG out of range, UNAVAILABLE without `CONFIG_NXDN`. `rfoundry_debug.py radio nxdn [rate=9600\|4800] [ran=N] [rx_ran=N] [tx_ran=N] [rx_gid=N] [tg=N\|unit=N] [unit_id=N] [emergency=0\|1]` changes only the fields given |
+ | 44 | flags u8, rx_dgid u8, tx_dgid u8, src 10 ASCII, dest 10 ASCII, down 10 ASCII, up 10 ASCII | the YSF settings ([ysf.md](ysf.md) 8, [ysf-codeplug.md](ysf-codeplug.md)), RAM only, for the VFO and a channel in YSF for now (a stored YSF channel runs on its own): flags bit 0 Narrow deviation (else Wide), bits 1-2 the data type (0 V/D-1, 1 Data FR, 2 DN, 3 VW); `rx_dgid` 0 takes every DG-ID, `tx_dgid` 0 to 127; the call signs space padded (a blank destination reads as `ALL`). The engine takes them at once, or when a transmission ends; a new data type or deviation starts it over. Read the `ysf` view. BAD_ARG out of range, UNAVAILABLE without `CONFIG_YSF`. `rfoundry_debug.py radio ysf [dt=vd1\|data\|dn\|vw] [dev=wide\|narrow] [dgid=N] [rx_dgid=N] [tx_dgid=N] [src=CALL] [dest=CALL] [down=CALL] [up=CALL]` changes only the fields given |
++| 100 | on u8 (0 / 1) | `radio_req_talkaround`: transmit on the receive frequency of a split FM or DMR channel or VFO, until the channel changes. Read `talkaround` in the `core` view: the radio core refuses simplex and receive-only channels. UNAVAILABLE without `CONFIG_TALKAROUND` |
+ 
+ Op 23 (`DL_OP_TONE_BURST`) now gives the error beep when refused on a DMR channel, in hotspot mode or without
+ `tx_tone`, instead of silently doing nothing.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4513,6 +4513,7 @@
+ void radio_req_dmr_target_clear(void) { req(RREQ_DMR_TARGET_CLEAR, 0); }
+ void radio_req_dmr_timeslot(uint8_t ts) { req(RREQ_DMR_TS, ts); }
+ void radio_req_dmr_color_code(uint8_t cc) { req(RREQ_DMR_CC, cc); }
++void radio_req_talkaround(bool on) { req(RREQ_TALKAROUND, on); }
+ void radio_req_vfo_sfr(uint8_t a) { req(RREQ_VFO_SFR, a); }
+ void radio_req_mode(uint8_t mode) { req(RREQ_MODE, mode); }
+ void radio_req_vfo_mode(uint8_t mode, uint8_t variant)

@@ -441,6 +441,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'knob-zone-channel-keys-es.patch', cwd=tree)
 	# Radio audio over the programming cable (CONFIG_USRP_SERIAL): FM receive and transmit for a host computer
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-serial-audio.patch', cwd=tree)
+	# Talkaround on and off over the debug link, and in the live view
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-talkaround.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
