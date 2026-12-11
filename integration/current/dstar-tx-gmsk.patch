@@ -78,7 +78,7 @@ index 136dd85..0484ec1 100644
 +static bool gmsk_profile(const air_profile_t *p)
 +{
 +	return p->sym_rate == 4800u && p->levels == 2 && p->shape == AIR_SHAPE_GAUSS &&
-+	       p->shape_param == 50u && p->dev_outer_hz == 1200u;
++	       (p->shape_param == 45u || p->shape_param == 50u) && p->dev_outer_hz == 1200u;
 +}
 +#endif
 +
@@ -137,14 +137,21 @@ index 136dd85..0484ec1 100644
  	a->txq_tail = a->txq_head;
  	a->end_req = false;
  	a->last_due = false;
-@@ -281,6 +323,160 @@ static AIR_ISR void tx_stop(hrc7000_air_t *a, uint32_t t, bool chip)
+@@ -281,6 +323,168 @@ static AIR_ISR void tx_stop(hrc7000_air_t *a, uint32_t t, bool chip)
  	ev_push(a, AIR_EV_TX_DONE, t);
  }
  
 +#if CONFIG_DSTAR_TX_GMSK
-+// At 8 kHz a sample advances 3/5 of a 4800-baud symbol. Five Q14 phases integrate the BT 0.5 Gaussian
-+// across five NRZ symbol intervals, with a fixed delay of two symbols. Each row sums to unity.
-+static const uint16_t gmsk_pulse[5][5] = {
++// At 8 kHz a sample advances 3/5 of a 4800-baud symbol. Each Q14 phase integrates the Gaussian across
++// five NRZ symbol intervals with two symbols of delay. Unit sums preserve the deviation of a settled symbol.
++static const uint16_t gmsk_pulse_bt45[5][5] = {
++	{     0,     6,  8186,  8186,     6 },
++	{     0,    54, 12259,  4071,     0 },
++	{     0,   341, 14615,  1428,     0 },
++	{     0,  1428, 14615,   341,     0 },
++	{     0,  4071, 12259,    54,     0 },
++};
++static const uint16_t gmsk_pulse_bt50[5][5] = {
 +	{ 0,    1,  8191, 8191, 1 },
 +	{ 0,   21, 12673, 3690, 0 },
 +	{ 0,  193, 15116, 1075, 0 },
@@ -193,6 +200,7 @@ index 136dd85..0484ec1 100644
 +
 +static void gmsk_fill(hrc7000_air_t *a, uint8_t half, uint32_t t)
 +{
++	const uint16_t (*pulse)[5] = a->p->shape_param == 45u ? gmsk_pulse_bt45 : gmsk_pulse_bt50;
 +	volatile uint8_t *ram = gmsk_ram(a, half);
 +	for (unsigned i = 0; i < HALF; i++) {
 +		unsigned phase = a->gmsk.phase;
@@ -204,7 +212,7 @@ index 136dd85..0484ec1 100644
 +		}
 +		int32_t sample = 0;
 +		for (unsigned k = 0; k < 5; k++) {
-+			sample += (int32_t)a->gmsk.history[k] * gmsk_pulse[phase][k];
++			sample += (int32_t)a->gmsk.history[k] * pulse[phase][k];
 +		}
 +		uint16_t pcm = (uint16_t)sample;
 +		ram[2u * i] = (uint8_t)(pcm >> 8);
@@ -298,7 +306,7 @@ index 136dd85..0484ec1 100644
  // A slot boundary: set up the slot that goes on air about 5 ms from now
  static AIR_ISR void boundary(hrc7000_air_t *a, uint32_t t)
  {
-@@ -351,6 +547,15 @@ AIR_ISR void hrc7000_air_isr_sys(hrc7000_air_t *a)
+@@ -351,6 +555,15 @@ AIR_ISR void hrc7000_air_isr_sys(hrc7000_air_t *a)
  		// is the same event, read before its clear took
  		uint32_t fresh = list & ~seen;
  		seen |= list;
@@ -314,7 +322,7 @@ index 136dd85..0484ec1 100644
  		if ((fresh & C7_SYS_FM_RX) != 0 && a->copy) {
  			take_half(a, t);
  			any = true;
-@@ -368,6 +573,11 @@ AIR_ISR void hrc7000_air_isr_sys(hrc7000_air_t *a)
+@@ -368,6 +581,11 @@ AIR_ISR void hrc7000_air_isr_sys(hrc7000_air_t *a)
  AIR_ISR void hrc7000_air_isr_timeslot(hrc7000_air_t *a)
  {
  	w(a, C7_INTERP_CLEAR, C7_INT_TS_TX | C7_INT_TS_RX);
@@ -326,7 +334,7 @@ index 136dd85..0484ec1 100644
  	if (a->tx != HRC7000_AIR_RX) {
  		boundary(a, now(a));
  		notify(a);
-@@ -501,6 +711,9 @@ void hrc7000_air_close(hrc7000_air_t *a, bool chip)
+@@ -501,6 +719,9 @@ void hrc7000_air_close(hrc7000_air_t *a, bool chip)
  	if (a->open) {
  		if (a->tx != HRC7000_AIR_RX) {
  			bool mod = a->mod_saved;
@@ -336,7 +344,7 @@ index 136dd85..0484ec1 100644
  			tx_stop(a, now(a), false);	// its TX_DONE goes nowhere: the session ends
  			if (chip) {
  				w(a, C7_LAYER2_TXRX_CTRL, TXRX_NONE);
-@@ -586,7 +799,13 @@ void hrc7000_air_poll(hrc7000_air_t *a)
+@@ -586,7 +807,13 @@ void hrc7000_air_poll(hrc7000_air_t *a)
  	if (a->open && a->tx != HRC7000_AIR_RX) {
  		uint32_t t = now(a);
  		uint32_t last = a->tick_any ? a->t_tick : a->t_begin;
@@ -351,7 +359,7 @@ index 136dd85..0484ec1 100644
  			a->st.stalls++;		// no slot clock or no RF TX interrupt: never leave the PA up without them
  			tx_stop(a, t, true);
  		}
-@@ -627,6 +846,18 @@ bool hrc7000_air_tx_begin(hrc7000_air_t *a)
+@@ -627,6 +854,18 @@ bool hrc7000_air_tx_begin(hrc7000_air_t *a)
  		a->mod_bias = r(a, C7_RF_MOD_BIAS);
  		a->mod_saved = true;
  		w(a, C7_RF_MOD_BIAS, hrc7000_air_mod_bias(a->p, a->mod_bias));
@@ -370,7 +378,7 @@ index 136dd85..0484ec1 100644
  		w(a, C7_LAYER2_TXRX_CTRL, TXRX_NONE);
  		w(a, C7_LAYER2_SLOTON, 0);
  		w(a, C7_WORK_MODE, C7_WORK_MODE_FM);	// through FM: resets the state machine
-@@ -639,11 +870,6 @@ bool hrc7000_air_tx_begin(hrc7000_air_t *a)
+@@ -639,11 +878,6 @@ bool hrc7000_air_tx_begin(hrc7000_air_t *a)
  		a->lead = HRC7000_AIR_TX_LEAD_SLOTS;
  		w(a, C7_LAYER2_CONTROL, L2_PHY_TX_MASTER);	// own timing: the first boundary comes within a slot
  		w(a, C7_AUDIO_BUFFER_CLR, 0x03);
@@ -461,7 +469,7 @@ index 8b53de1..211da46 100644
 +	const uint8_t *ram = &buf[C7_TX_RAM + 0x30u + (half - 1u) * HALF * 2u];
 +	for (unsigned i = 0; i < HALF; i++) {
 +		const double t = (start + i) * 3.0 / 5.0 - 2.0;
-+		const double scale = 3.141592653589793 / sqrt(2.0 * log(2.0)); // 1 / (sqrt(2) * sigma) at BT 0.5
++		const double scale = 6.283185307179586 * (prof.shape_param / 100.0) / sqrt(2.0 * log(2.0));
 +		double expected = 0;
 +		for (int j = 0; j < (int)GMSK_SYMBOLS; j++) {
 +			expected += gmsk_sign(j) * (erf((t - j) * scale) - erf((t - j - 1) * scale));
@@ -471,12 +479,12 @@ index 8b53de1..211da46 100644
 +	}
 +}
 +
-+static void test_gmsk_tx(void)
++static void test_gmsk_tx(uint8_t bt)
 +{
 +	setup();
 +	prof.levels = 2;
 +	prof.shape = AIR_SHAPE_GAUSS;
-+	prof.shape_param = 50;
++	prof.shape_param = bt;
 +	prof.dev_outer_hz = 1200;
 +	CHECK(hrc7000_air_tx_fit(&prof) == (AIR_FIT_TX | AIR_FIT_DEV_APPROX | AIR_FIT_UNTESTED));
 +	CHECK(hrc7000_air_open(A, &prof, AIR_FIT_RX | AIR_FIT_TX, on_event, NULL));
@@ -533,12 +541,13 @@ index 8b53de1..211da46 100644
  int main(void)
  {
  	test_pure();
-@@ -879,6 +976,9 @@ int main(void)
+@@ -879,6 +976,10 @@ int main(void)
  	test_copy_watchdog();
  	test_open_close_dmr();
  	test_fuzz();
 +#if CONFIG_DSTAR_TX_GMSK
-+	test_gmsk_tx();
++	test_gmsk_tx(45);
++	test_gmsk_tx(50);
 +#endif
  	printf("hrc7000AirTest: %d checks, %d failures\n", checks, failures);
  	return failures != 0;

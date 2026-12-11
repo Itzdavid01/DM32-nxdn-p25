@@ -22,10 +22,13 @@ filter response still require measurements on hardware.
 ### Gaussian transmit waveform
 
 With D-STAR enabled, the firmware sends the 4800-symbol/s stream through the
-HR_C7000 FM sample RAM with BT 0.5 Gaussian pulse shaping. It bypasses the FM
-voice filter and pre-emphasis and scales the calibrated two-point modulator
-setting for the profile's nominal ±1.2 kHz. The sample path's actual RF gain
-and frequency response still need measurement. Build with
+HR_C7000 FM sample RAM with BT 0.45 Gaussian pulse shaping. This slows the
+frequency transitions and limits spectral spread from the 8 kHz sample path.
+The pulse has unity DC gain and leaves the calibrated two-point modulator
+setting for a nominal ±1.2 kHz settled deviation. The FM voice filter and
+pre-emphasis are bypassed. The receiver tests cover BT 0.45 and BT 0.50
+signals. Occupied bandwidth and interoperability on physical radios still
+need measurement. Build with
 `MAKEFLAGS=CONFIG_DSTAR_TX_GMSK=n python3 tools/build_current.py --tree build/dstar-rrc`
 to compare with the modem's original DMR pulse filter.
 
