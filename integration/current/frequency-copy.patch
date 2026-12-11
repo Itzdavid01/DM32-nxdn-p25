@@ -295,7 +295,7 @@ index 5661d4f..d0fed13 100644
  msgctxt "WORD_DUAL_WATCH"
  msgid "Dual watch"
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 211874b..a2b16dc 100644
+index 211874b..a6e7790 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -7916,7 +7916,7 @@ static bool mixed_rx_start(void)
@@ -307,16 +307,19 @@ index 211874b..a2b16dc 100644
  
  // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
  #if CONFIG_SCAN && CONFIG_UI_SETTINGS
-@@ -7940,6 +7940,8 @@ static bool tool_shown(uint16_t i)
+@@ -7940,9 +7940,9 @@ static bool tool_shown(uint16_t i)
  		return false;
  	if (i == T_RSSI_GRAPH)
  		return CONFIG_RSSI_GRAPH;
-+	if (i == T_FREQ_COPY)
-+		return CONFIG_MONITOR_SCAN && board.radio && board.radio->frequency_copy != NULL;
- 	if (i == T_MONITOR_SCAN) {
+-	if (i == T_MONITOR_SCAN) {
++	if (i == T_MONITOR_SCAN || i == T_FREQ_COPY) {
  #if CONFIG_MONITOR_SCAN
- 		return true;
-@@ -8015,6 +8017,7 @@ static void tools_item(uint16_t row, ui_item_t *it)
+-		return true;
++		return i == T_MONITOR_SCAN || (board.radio && board.radio->frequency_copy != NULL);
+ #else
+ 		return false;
+ #endif
+@@ -8015,6 +8015,7 @@ static void tools_item(uint16_t row, ui_item_t *it)
  		TRN(TONE_SCAN_TITLE, "Tone search"), TRN(RSSI_GRAPH_TITLE, "RSSI graph"),
  #if CONFIG_MONITOR_SCAN
  		[T_MONITOR_SCAN] = TRN(MSCAN_TITLE, "Frequency Scan"),
@@ -324,7 +327,7 @@ index 211874b..a2b16dc 100644
  #endif
  #if CONFIG_CW
  		[T_CW] = TRN(MORSE_TOOL_TITLE, "Morse"),
-@@ -8154,6 +8157,16 @@ static void tools_select(uint16_t row, bool hold)
+@@ -8154,6 +8155,16 @@ static void tools_select(uint16_t row, bool hold)
  #endif
  	#if CONFIG_MONITOR_SCAN
  	case T_MONITOR_SCAN: ui_push(SCR_MONITOR_SCAN, 0); break;
@@ -341,7 +344,7 @@ index 211874b..a2b16dc 100644
  #endif
  #if CONFIG_CW
  	case T_CW: ui_push(SCR_MORSE, 0); break;
-@@ -8407,7 +8420,8 @@ static void monitor_item(uint16_t i, ui_item_t *it)
+@@ -8407,7 +8418,8 @@ static void monitor_item(uint16_t i, ui_item_t *it)
  	case MS_SRC_ID: label = "Source ID"; if (m->source_id) sb_u32(&b, m->source_id, 1); break;
  	case MS_FREQ:
  		label = TR(APRS_LABEL_FREQUENCY, "Frequency");
@@ -351,7 +354,7 @@ index 211874b..a2b16dc 100644
  		break;
  	case MS_SIGNAL:
  		label = "RSSI";
-@@ -8436,6 +8450,11 @@ static void monitor_item(uint16_t i, ui_item_t *it)
+@@ -8436,6 +8448,11 @@ static void monitor_item(uint16_t i, ui_item_t *it)
  			sb_u32(&b, m->tg, 1);
  		break;
  	case MS_ID:
@@ -363,7 +366,7 @@ index 211874b..a2b16dc 100644
  		label = m->mode == MC_P25 ? "NAC" : m->mode == MC_YSF ? "DG-ID" :
  			m->mode == MC_M17 ? "CAN" : m->mode == MC_NXDN48 || m->mode == MC_NXDN96 ? "RAN" : "ID";
  		if (m->id != UINT16_MAX) {
-@@ -8529,7 +8548,7 @@ static void monitor_save(void)
+@@ -8529,7 +8546,7 @@ static void monitor_save(void)
  		return;
  	}
  	channel_t ch = { .rx_hz = m->hz, .tx_hz = m->hz, .rx_only = true, .bw = RADIO_BW_12K5,
