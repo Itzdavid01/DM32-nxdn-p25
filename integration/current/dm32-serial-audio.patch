@@ -1,0 +1,4379 @@
+diff --git a/Makefile b/Makefile
+index 11abc8a..927d622 100644
+--- a/Makefile
++++ b/Makefile
+@@ -247,6 +247,18 @@ APP_SRC += $(sort $(NET_SRC-y))
+ # The PCM stream shared between the radio's users, a host audio session (USRP) and APRS receive
+ MUX_SRC-$(CONFIG_NET_USRP) += core/usbaudio/audio_mux.c core/usbaudio/pcm_slip.c
+ MUX_SRC-$(CONFIG_APRS_RX) += core/usbaudio/audio_mux.c core/usbaudio/pcm_slip.c
++# Open Radio: the serial audio codec on the host link (core/usbaudio/usrp_serial.c): one USRP mu-law datagram per
++# 0xA6 frame, the debug link's CRC, usrp.c the datagram it carries. What another owner already compiles - the mux
++# with NET_USRP or APRS_RX, usrp.c with NET_USRP, dl_frame.c with the debug link (its glob) or the stub entry -
++# is added here only when that owner is off: the same path twice in APP_SRC is twice on the link line, and the
++# link refuses the duplicate symbols (measured: the dm32 image with the switch on)
++MUX_SRC-$(CONFIG_USRP_SERIAL) += core/usbaudio/audio_mux.c core/usbaudio/pcm_slip.c core/usbaudio/usrp_serial.c
++ifneq ($(CONFIG_NET_USRP),y)
++MUX_SRC-$(CONFIG_USRP_SERIAL) += core/usbaudio/usrp.c
++endif
++ifeq ($(filter y,$(CONFIG_DEBUGLINK) $(CONFIG_STUB_ENTRY)),)
++MUX_SRC-$(CONFIG_USRP_SERIAL) += core/debuglink/dl_frame.c
++endif
+ APP_SRC += $(sort $(MUX_SRC-y))
+ # Their text formatting (key=value views, JSON, protocol lines) is the debug link's dl_fmt.c, built here without it.
+ # The crash log's summary line uses it too
+diff --git a/boards/dm32/audio_dm32.c b/boards/dm32/audio_dm32.c
+new file mode 100644
+index 0000000..b5cf098
+--- /dev/null
++++ b/boards/dm32/audio_dm32.c
+@@ -0,0 +1,94 @@
++// Open Radio. License: see repository (undecided).
++// DM-32UV audio taps (hal/hal_audio_tap.h): the host voice session's FM receive and transmit
++// (docs/design/OR-E-network-radio.md, docs/spec/hardware-dm32.md 9.2).
++//
++// Receive: the modem's own copy of its demodulated FM audio (fm_rx_audio.c) is fanned out to a second reader of its
++// own and pumped into the audio mux's session ring (audio_mux.h) while a session receives FM; the listen route — the
++// FD6818's audio on the modem's input, the speaker playing FM through the modem's playback (radio_dm32.c) — is held
++// exactly as APRS holds it, so the speaker keeps playing whatever the session does. The copy is unsquelched and its
++// receiver noise reaches full scale at the reset AF gain (measured, docs/spec/modem-hrc7000.md 8.5): the session
++// gates in software, forwarding samples only while the radio's audio hook says the squelch is open
++// (dm32_fm_rx_audio), and draining its reader while gated so the interrupt's drop check — the slowest active
++// reader — never stalls the APRS demodulator that shares the ring. AUDIO_TAP_FM_RX_RAW is not advertised: the copy
++// is the FD6818's demodulated, de-emphasized voice output and there is no earlier signal to tap (the todo 7 evidence,
++// hardware-dm32.md 9.2).
++//
++// Transmit: dm32_fm_tx_inject (radio_dm32.c) puts the host's samples on the prompt FIFO with ring play and the
++// microphone muted — the same route APRS AFSK measured on the SDR bench (hardware-dm32.md 9.1) — topped up every
++// 2 ms in 32-sample chunks. One FIFO owner: injection refuses while the AFSK modulator is busy and the AFSK route
++// refuses while a session injects, so an APRS transmission during a session is refused with the APRS layer's own
++// busy status and retried, never interleaved on air; beeps are held off the FIFO for the injection's duration
++// (silent, as during an AFSK transmission) and ring play never turns on during DMR TX. Valid only while the radio
++// transmits FM; the core ends it on unkey (tx_off's safety net) and on a local PTT taking the transmission over.
++// fm_tx_nominal_peak publishes the measured scale (PCM 2750 ≈ 3.1 kHz peak, 9.1) for the host to aim its level at:
++// the ring play bypasses the mic's ADC path, so the FM limiter doesn't cap it (measured, modem-hrc7000.md 8.4) —
++// the on-air deviation is the bench gate's to confirm.
++#include "config.h"
++#if CONFIG_DMR && CONFIG_APRS_RX
++#include "dm32.h"
++#include "fm_rx_audio.h"
++#include "usbaudio/audio_mux.h"
++
++// The session's receive pump (audio_mux.h): the radio task (audio_mux_service) is the only caller
++static bool pump_start(void)
++{
++	dm32_fm_listen(true);
++	if (!hrc_fm_rx_tap_start()) {
++		dm32_fm_listen(false);	// no reader on the ring: don't hold the route either
++		return false;
++	}
++	return true;
++}
++
++// The software squelch: while the radio's audio hook is closed (or the radio transmits) the copy is drained into
++// the scratch the caller ignores when 0 comes back — full-scale noise never reaches the session, and the whole
++// copy is drained in the one call so the shared ring never waits on it (the interrupt would drop halves for the
++// APRS demodulator too)
++static uint32_t pump_pcm(int16_t *pcm, uint32_t max)
++{
++	uint16_t n = hrc_fm_rx_tap_read(pcm, (uint16_t)max);
++	if (dm32_fm_rx_audio()) {
++		return n;	// open: the chunk is the session's
++	}
++	while ((n = hrc_fm_rx_tap_read(pcm, (uint16_t)max)) != 0) {
++	}
++	return 0;
++}
++
++static void pump_stop(void)
++{
++	hrc_fm_rx_tap_stop();
++	dm32_fm_listen(false);
++}
++
++static const audio_mux_pump_t fm_pump = {
++	.start = pump_start,
++	.pump = pump_pcm,
++	.stop = pump_stop,
++};
++
++// hal_audio_tap_t: FM receive and transmit. A session that asks for FM on a build without it (CONFIG_APRS_RX off
++// here, or a board with no tap) is answered with the contracted fm_unavailable by the session layer that reads these
++// caps; on this board the net USRP session (usrp_net.c) and the serial one key FM transmit on exactly this
++// AUDIO_TAP_FM_TX bit with fm_tx_inject wired, and the microphone and its deviation behaviour are untouched
++// whenever no session runs (the route is taken only between tx() and tx_off(), radio_sm.c)
++const hal_audio_tap_t dm32_audio_tap = {
++	.caps = AUDIO_TAP_FM_RX | AUDIO_TAP_FM_TX,
++	.fm_tx_inject = dm32_fm_tx_inject,
++	// The measured APRS scale (9.1): PCM 2750 ≈ 3.1 kHz peak through this route, so 2660 for the 3 kHz nominal
++	// deviation of a 25 kHz channel; 12.5 kHz channels' 1.5 kHz nominal is half of it (1330). Ring play is not
++	// capped by the mic's FM limiter (measured, modem-hrc7000.md 8.4), and the radio consumes the peak where the
++	// host's samples enter the FM path (radio_dm32.c, usbaudio/fm_tx_scale.h) — the anchor is speech level, so
++	// a -20 dBFS u-law input (PCM 3212 of 32124) deviates nominally:
++	//   input dBFS:   0 dBFS        -20 dBFS                -40 dBFS
++	//   sent, 25 kHz: 26603         2660  = nominal (3.0 kHz)   266
++	//   sent, 12.5k:  13301         1330  = nominal (1.5 kHz)   133
++	// A 0 dBFS input still over-deviates ~10x: the scale anchors speech, it is not a limiter
++	.fm_tx_nominal_peak = 2660,
++};
++
++void dm32_audio_tap_init(void)
++{
++	audio_mux_pump_set(&fm_pump);
++}
++#endif
+diff --git a/boards/dm32/board.c b/boards/dm32/board.c
+index adfcc04..4f65e4d 100644
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -136,6 +136,9 @@ const board_t board = {
+ #if CONFIG_DMR
+ 	.dmr = &hrc_dmr,
+ 	.audio = &hrc_audio_pcm,
++#if CONFIG_APRS_RX
++	.audio_tap = &dm32_audio_tap,	// Open Radio: the host voice session's FM receive, on the modem's RX copy (audio_dm32.c)
++#endif
+ 	.vocoder = &hrc_vocoder,
+ #if CONFIG_DMR_REPLAY
+ 	.dmr_replay = dmr_replay,
+@@ -301,6 +304,9 @@ void board_init(void)
+ 	dm32_power.init();
+ 	dm32_flash.init();
+ 	bf_cal_load(&hrc_flash_spi0, 0x710000u);	// other firmware may keep a decoded copy there
++#if CONFIG_DMR && CONFIG_APRS_RX
++	dm32_audio_tap_init();	// Open Radio: the FM receive tap's pump into the audio mux (audio_dm32.c)
++#endif
+ #if CONFIG_GPS
+ 	hrc_gps_init(&gps_cfg);
+ #endif
+diff --git a/boards/dm32/config.mk b/boards/dm32/config.mk
+index 246fdc0..9f34cfb 100644
+--- a/boards/dm32/config.mk
++++ b/boards/dm32/config.mk
+@@ -54,4 +54,4 @@ CONFIG_NET_APRSIS ?= n
+ BOARD_UNSUPPORTED += NAND_STORAGE	# the data flash is SPI NOR, GD25Q128 class (docs/spec/hardware-dm32.md 10)
+ # What the hardware can do but this radio's driver or glue doesn't yet (docs/build-config.md, "Unsupported, not
+ # written, unconfirmed"): off by default, and off in ci's maximal configuration too
+-BOARD_NOT_WRITTEN += AUDIO_PROBE	# no board.audio_tap yet
++BOARD_NOT_WRITTEN += AUDIO_PROBE	# the probe's chip hooks are not written (the FM receive tap is: audio_dm32.c)
+diff --git a/boards/dm32/dm32.h b/boards/dm32/dm32.h
+index 59c49ff..a3bbd31 100644
+--- a/boards/dm32/dm32.h
++++ b/boards/dm32/dm32.h
+@@ -49,6 +49,15 @@ void dm32_lcdbus_unlock(void);
+ void dm32_speaker_pcm(bool on);
+ uint8_t dm32_vox_level(void);
+ void dm32_bcast_audio(bool on);	// the broadcast receiver's audio path (CONFIG_BCAST_FM)
++// Open Radio: the host voice session's FM taps (audio_dm32.c) — receive: the modem's RX copy fanned out to a second
++// reader (fm_rx_audio.c) and pumped into the audio mux (audio_mux_pump_t), held on the listen route APRS takes and
++// gated on the radio's own audio hook; transmit: the host's samples injected into the prompt FIFO with ring play
++// and the microphone muted (CONFIG_DMR && CONFIG_APRS_RX)
++extern const hal_audio_tap_t dm32_audio_tap;
++void dm32_audio_tap_init(void);
++void dm32_fm_listen(bool on);	// radio_dm32.c: hold the receive route for the tap's reader
++bool dm32_fm_rx_audio(void);	// radio_dm32.c: FM receive, not transmitting, the squelch open
++bool dm32_fm_tx_inject(audio_tap_pull_t pull, audio_tap_mode_t mode);	// radio_dm32.c: the tap's fm_tx_inject
+ 
+ // --- Diagnostics (diag_dm32.c) ---
+ typedef struct {
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 5c4b20a..6c8f9b0 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -16,6 +16,8 @@
+ #include "modem/hrc7000/hrc7000.h"
+ #include "fm_rx_audio.h"
+ #include "hrc_afsk.h"
++#include "prompt_fifo.h"
++#include "usbaudio/fm_tx_scale.h"
+ #include "radio/ref_trim.h"
+ #include "radio/pa_keyup.h"
+ #if CONFIG_MONITOR_SCAN && CONFIG_SUBTONE
+@@ -138,6 +140,8 @@ static bool rx_audio;		// the squelch is open (the radio's audio hook)
+ static bool asleep;		// the receiver is powered down between listen windows (rx_sleep)
+ static bool aprs_listen;	// APRS takes the HR_C7000's FM audio (aprs_listen_route)
+ static bool afsk_tx;		// APRS tones play through the prompt FIFO into the modulator (afsk_tx_route)
++static bool host_listen;	// the host voice tap holds the same receive route (dm32_fm_listen, audio_dm32.c: Open Radio)
++static volatile bool host_tx;	// Open Radio: the host voice session's audio is on the prompt FIFO into the modulator (dm32_fm_tx_inject)
+ 
+ // The speaker amplifier is on while any user wants it
+ #define AMP_RADIO	0x01u	// receive audio
+@@ -161,6 +165,9 @@ static void speaker_source(void);
+ static void rx_gate(void);
+ static void ring_play(void);
+ static void amp(uint8_t who, bool on);
++#if CONFIG_DMR && CONFIG_APRS_RX
++static void inject_stop(void);	// Open Radio: ends the host session's FM injection (dm32_fm_tx_inject's route off)
++#endif
+ static void tx_tone_side(bool on);
+ 
+ // ---- FD6818 bus ----
+@@ -743,6 +750,11 @@ static void tx_end(bool keep)
+ 	if (afsk_tx) {
+ 		hrc_afsk.tx_stop();	// the core stops the tones first; this is the safety net
+ 	}
++#endif
++#if CONFIG_DMR && CONFIG_APRS_RX
++	if (host_tx) {
++		inject_stop();	// Open Radio: the core ends a host transmission by unkeying (tx_off); the safety net
++	}
+ #endif
+ 	if (mode == RADIO_MODE_FM) {
+ 		hrc7000_fm_idle(&modem);
+@@ -906,13 +918,14 @@ static void speaker_source(void)
+ {
+ 	// The FD6818's output is squelched noise while the squelch is closed: the speaker listens to it only while it is open
+ 	bool fm_open = mode == RADIO_MODE_FM && !transmitting && !pcm_on && rx_audio;
+-	bool analog = fm_open && !aprs_listen;
++	bool listen = aprs_listen || host_listen;	// someone reads the HR_C7000's copy: its input stays on the FD6818
++	bool analog = fm_open && !listen;
+ 	hrc_pin_write(PIN_SPK_SOURCE, analog);
+ 	if (!transmitting) {
+ 		hrc_pin_write(PIN_MIC_PATH, !analog);
+ 	}
+ 	if (mode == RADIO_MODE_FM && !transmitting) {
+-		bool play = fm_open && aprs_listen;
++		bool play = fm_open && listen;
+ 		uint32_t s = hrc_irq_save();	// the AUDIO_CONTROL shadow is shared with the audio task
+ 		hrc7000_audio_bits(&modem, play ? C7_AUDIO_FM_PLAY : 0, play ? 0 : C7_AUDIO_FM_PLAY);
+ 		hrc_irq_restore(s);
+@@ -937,6 +950,32 @@ static void aprs_listen_route(bool on)
+ }
+ #endif
+ 
++#if CONFIG_DMR && CONFIG_APRS_RX
++// Open Radio: the host voice session's FM receive tap (audio_dm32.c) holds the same receive route APRS takes — the
++// FD6818's audio stays on the HR_C7000's input, and an open squelch plays FM to the speaker through the HR_C7000's
++// own playback instead. The radio task (audio_mux_service)
++void dm32_fm_listen(bool on)
++{
++	uint32_t s = hrc_irq_save();	// dm32_speaker_pcm runs speaker_source from the audio task
++	host_listen = on;
++	if (rx_audio) {
++		amp(AMP_RADIO, false);	// the source changes under an open squelch: no click
++	}
++	speaker_source();
++	if (rx_audio) {
++		amp(AMP_RADIO, true);
++	}
++	hrc_irq_restore(s);
++}
++
++// The tap's software squelch: the modem's copy is unsquelched and its receiver noise reaches full scale
++// (modem-hrc7000.md 8.5), so the tap forwards audio only while the radio's own audio hook is open in FM receive
++bool dm32_fm_rx_audio(void)
++{
++	return mode == RADIO_MODE_FM && !transmitting && rx_audio;
++}
++#endif
++
+ static void amp(uint8_t who, bool on)
+ {
+ 	static uint8_t users;
+@@ -972,10 +1011,11 @@ static void audio(bool on)
+ // modulator, so a beep during DMR TX (the talk permit tone) put audio on the 4FSK and the bursts it overlapped lost
+ // their sync (checked on the SDR bench: the voice LC headers sent during the tone didn't decode). In DMR the gate in
+ // audio_pcm.c holds it off while the engine transmits; armed between bursts, the radio receives and beeps play (the
+-// talk permit before the first burst). In FM TX the microphone has the modulator
++// talk permit before the first burst). In FM TX the microphone has the modulator — unless APRS's AFSK tones or the
++// host session's injection (Open Radio, dm32_fm_tx_inject) take the ring into the modulator with the microphone muted
+ static void ring_play(void)
+ {
+-	bool on = (pcm_on && !(transmitting && mode != RADIO_MODE_DMR)) || afsk_tx;
++	bool on = (pcm_on && !(transmitting && mode != RADIO_MODE_DMR)) || afsk_tx || host_tx;
+ 	hrc_audio_pcm_ring(&modem, on);
+ }
+ 
+@@ -1005,8 +1045,8 @@ void dm32_speaker_pcm(bool on)
+ // voice would ride on the tones. Switch the mic to the muted codec path while the tones play.
+ static bool afsk_tx_route(bool on)
+ {
+-	if (on && (!transmitting || mode != RADIO_MODE_FM)) {
+-		return false;
++	if (on && (!transmitting || mode != RADIO_MODE_FM || host_tx)) {
++		return false;	// Open Radio: a host session owns the FIFO — refused; the APRS layer reports it busy and retries
+ 	}
+ 	afsk_tx = on;
+ 	fm_signal_mic_route();
+@@ -1015,6 +1055,103 @@ static bool afsk_tx_route(bool on)
+ }
+ #endif
+ 
++#if CONFIG_DMR && CONFIG_APRS_RX
++// Open Radio: the host voice session's FM transmit injection (the tap's fm_tx_inject, audio_dm32.c;
++// docs/design/OR-E-network-radio.md, docs/spec/hardware-dm32.md 9.2). The prompt FIFO with ring play feeds the FM
++// modulator while FM_PTT is on — the path APRS AFSK measured on the SDR bench (9.1, hrc_afsk.c) — so the host's
++// voice goes there with the same route discipline: the microphone muted (CR_ADC bit 7: unmuted it rides under the
++// host audio at the modulator), speaker PCM held off the FIFO (beeps silent for the injection's duration, exactly
++// as during an AFSK transmission), 32-sample chunks with the FIFO's settle wait (prompt_fifo.h) topped up every
++// 2 ms by the one timer the platform doesn't name — AFSK's is TIMER 4. The FIFO has one owner: injection refuses
++// while the AFSK modulator is busy (its drain window included), afsk_tx_route refuses the other way round, so an
++// APRS transmission during a session fails with the APRS layer's own busy status and its interval retries it —
++// never interleaved on air. Valid only between tx() and tx_off() (radio_sm.c keys the host through the tap and
++// ends it here); a local PTT taking the transmission over pulls the injection at once (radio_sm.c's preempt).
++// Ring play stays off during DMR TX (the audio_pcm gate, modem-hrc7000.md 8.4), so it never rides the 4FSK
++#define TIMER_INJECT	6u			// the one free hrc timer (platform.h names 1-5)
++static audio_tap_pull_t host_pull;	// the core's pull (audio_mux_fm_pull: the host's jitter buffer, IRQ-safe)
++static bool inject_irq_set;
++static int16_t inject_chunk[C7_PROMPT_CHUNK];
++static bool inject_pending;		// a chunk the full FIFO refused: first out on the next tick
++static int32_t inject_gain_x256;	// Open Radio (row 18): the host's level into the modulator's, x256 (fm_tx_gain_x256)
++
++// Keep the FIFO topped up with the host's samples (hrc_afsk.c's fill does the same for tones): pull a chunk, push
++// it while there is room, keep what the FIFO refused for the next tick
++static void inject_fill(void)
++{
++	for (;;) {
++		if (!inject_pending) {
++			host_pull(inject_chunk, C7_PROMPT_CHUNK);
++			fm_tx_apply(inject_chunk, C7_PROMPT_CHUNK, inject_gain_x256);	// row 18: this path's own scaling
++			inject_pending = true;
++		}
++		if (!hrc_prompt_push(&modem, inject_chunk)) {
++			return;
++		}
++		inject_pending = false;
++	}
++}
++
++// IRQ_TIMER6, every 2 ms: half a chunk's time, as AFSK's tick
++static void inject_tick(void)
++{
++	hrc_timer_ack(TIMER_INJECT);
++	if (host_tx) {
++		inject_fill();
++	}
++}
++
++static void inject_stop(void)
++{
++	if (!host_tx) {
++		return;
++	}
++	uint32_t s = hrc_irq_save();	// the tick is the other reader of host_tx
++	hrc_timer_stop(TIMER_INJECT);
++	host_tx = false;
++	hrc_irq_restore(s);
++	hrc7000_codec_mute(&modem, false, false);	// the microphone again
++	ring_play();
++	hrc_audio_pcm_hold(false);			// beeps again (chunks queued meanwhile play after, ring play off here)
++}
++
++// hal_audio_tap_t.fm_tx_inject (audio_dm32.c's tap): pull non-NULL makes the host's samples the FM modulation
++// source, NULL gives the microphone back. Radio task (radio_sm.c's host key path, and its local-PTT preempt)
++bool dm32_fm_tx_inject(audio_tap_pull_t pull, audio_tap_mode_t tap_mode)
++{
++	if (pull == NULL) {
++		inject_stop();
++		return true;
++	}
++	if (!transmitting || mode != RADIO_MODE_FM || tap_mode != AUDIO_TAP_VOICE) {
++		return false;	// FM TX only, and voice: the flat mode's own waveform (Bell 202) is the AFSK path's
++	}
++#if CONFIG_APRS_AFSK
++	if (hrc_afsk.tx_busy()) {
++		return false;	// the FIFO is AFSK's until its last chunk drains: never interleaved on air
++	}
++#endif
++	// Open Radio (row 18): the host's level scaled to the channel's nominal deviation - fm_tx_nominal_peak consumed
++	// here (usbaudio/fm_tx_scale.h): -20 dBFS of u-law full scale (PCM 3212) lands on the published peak, half on
++	// the narrow channels. This path only: the microphone's and the DMR encoder's levels are untouched
++	inject_gain_x256 = fm_tx_gain_x256(dm32_audio_tap.fm_tx_nominal_peak, tx_wide);
++	host_pull = pull;
++	host_tx = true;
++	hrc_audio_pcm_hold(true);		// first: no beep chunk may land between the host's
++	hrc7000_codec_mute(&modem, true, false);	// CR_ADC bit 7: the local mic off the modulator
++	ring_play();				// ring play on with the mic muted: the FIFO is the modulator's source
++	if (!inject_irq_set) {
++		hrc_irq_register(IRQ_TIMER6, inject_tick);
++		hrc_irq_enable(IRQ_TIMER6, true);
++		inject_irq_set = true;
++	}
++	inject_pending = false;
++	inject_fill();		// task level, before the timer runs (hrc_afsk.c's tx_start primes the same way)
++	hrc_timer_periodic(TIMER_INJECT, 2000u);
++	return true;
++}
++#endif
++
+ #if CONFIG_BCAST_FM
+ // The broadcast receiver's audio (hrc_bcast.h audio_path) needs the amplifier. The core mutes the channel's audio
+ // while it plays, so the speaker source stays on the codec, which is silent then
+diff --git a/config/features.mk b/config/features.mk
+index a05f3e5..7504b7b 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -97,6 +97,10 @@ CONFIG_NET_APRSIS ?= $(if $(and $(filter y,$(CONFIG_NET_TCP)),$(filter y,$(CONFI
+ # needs the radio's audio paths to the processor, which radios have both ways, DMR only or FM one way
+ # (docs/feature-matrix.md) (needs DMR_IP_GATEWAY; core/usbaudio, docs/spec/usb-audio.md)
+ CONFIG_NET_USRP ?= $(CONFIG_DMR_IP_GATEWAY)
++# Open Radio: serial USRP voice on the host port beside the debug link (core/usbaudio/usrp_serial.c; the frozen
++# contract is Open Radio's docs/design/OR-E-network-radio.md). One mu-law datagram per 0xA6 frame, the debug link's
++# CRC; needs HOSTLINK. Off: the port carries the protocols it always did, unchanged
++CONFIG_USRP_SERIAL ?= n
+ # mDNS / DNS-SD responder on the USB network link: <host>.local and the radio's services (needs DMR_IP_GATEWAY, the
+ # IP stack it runs on; core/net/mdns.c, docs/spec/mdns.md)
+ CONFIG_MDNS ?= $(CONFIG_DMR_IP_GATEWAY)
+@@ -378,7 +382,7 @@ CONFIG_GPS_UTM ?= $(CONFIG_GPS_SKY)
+ 
+ FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS STARTUP_PIN SCAN DUAL_WATCH BEEP DIGITAL_RX_TRIM FM_TX_TONES DTMF \
+-	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200
++	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200 USRP_SERIAL
+ 
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+@@ -515,6 +519,11 @@ ifneq ($(call feature_on,SATELLITE_TLE),)
+     $(error CONFIG_SATELLITE_TLE=y needs CONFIG_DEBUGLINK=y)
+   endif
+ endif
++ifneq ($(call feature_on,USRP_SERIAL),)
++  ifeq ($(call feature_on,HOSTLINK),)
++    $(error CONFIG_USRP_SERIAL=y needs CONFIG_HOSTLINK=y)
++  endif
++endif
+ ifneq ($(call feature_on,TASK_STACKS),)
+   ifeq ($(call feature_on,DEBUGLINK),)
+     $(error CONFIG_TASK_STACKS=y needs CONFIG_DEBUGLINK=y)
+diff --git a/core/config.h b/core/config.h
+index d1de82b..646770a 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -304,6 +304,12 @@
+ #ifndef CONFIG_AUDIO_PROBE
+ #define CONFIG_AUDIO_PROBE		(CONFIG_DEBUGLINK && CONFIG_DMR)
+ #endif
++// Open Radio: serial USRP voice on the host port, a second side protocol beside the debug link
++// (core/usbaudio/usrp_serial.c; the wire contract is Open Radio's docs/design/OR-E-network-radio.md). Default off:
++// the port carries the protocols it always did, unchanged
++#ifndef CONFIG_USRP_SERIAL
++#define CONFIG_USRP_SERIAL		0
++#endif
+ #ifndef CONFIG_STUB_ENTRY
+ #define CONFIG_STUB_ENTRY		CONFIG_HOSTLINK
+ #endif
+@@ -619,6 +625,9 @@
+ #if CONFIG_STUB_ENTRY && !CONFIG_HOSTLINK
+ #error "CONFIG_STUB_ENTRY needs CONFIG_HOSTLINK"
+ #endif
++#if CONFIG_USRP_SERIAL && !CONFIG_HOSTLINK
++#error "CONFIG_USRP_SERIAL needs CONFIG_HOSTLINK"
++#endif
+ #if (CONFIG_APRS_AFSK && !(CONFIG_APRS && CONFIG_FM)) || (CONFIG_APRS_DMR && !(CONFIG_APRS && CONFIG_DMR))
+ #error "an APRS backend is on without its parents (APRS_AFSK needs APRS and FM; APRS_DMR needs APRS and DMR)"
+ #endif
+diff --git a/core/hostlink/build_info.c b/core/hostlink/build_info.c
+index 082c1b4..e86098e 100644
+--- a/core/hostlink/build_info.c
++++ b/core/hostlink/build_info.c
+@@ -84,6 +84,9 @@ static const char features[] =
+ #if CONFIG_APRS_RX
+ 	"APRS_RX,"
+ #endif
++#if CONFIG_USRP_SERIAL
++	"USRP_SERIAL,"
++#endif
+ #if CONFIG_APRS_IGATE
+ 	"APRS_IGATE,"
+ #endif
+diff --git a/core/hostlink/hostlink.c b/core/hostlink/hostlink.c
+index a2e6795..57d96f5 100644
+--- a/core/hostlink/hostlink.c
++++ b/core/hostlink/hostlink.c
+@@ -6,6 +6,9 @@
+ #include "hostlink/hostlink.h"
+ #include "board.h"
+ #include "hal_time.h"
++#if CONFIG_USRP_SERIAL
++#include "usbaudio/usrp_serial.h"	// Open Radio: the serial audio side protocol, started in hostlink_start
++#endif
+ #if CONFIG_HOTSPOT
+ #include "hotspot/mmdvm.h"
+ #include "hotspot/hotspot.h"
+@@ -83,6 +86,7 @@ static bool ppp_on;				// the port carries PPP: its bytes go to core/net/ppp.c,
+ static hostlink_cps_fn cps_handler;
+ static bool (*cps_mid_request)(void);
+ static const hostlink_side_t *side;
++static const hostlink_side_t *side2;	// Open Radio: the serial audio side protocol, beside the debug link
+ static const hostlink_tnc_t *tnc;
+ static uint32_t last_byte_ms;
+ static uint32_t last_main_ms;		// the last byte for the mode's own protocol (side frames don't count)
+@@ -167,6 +171,12 @@ void hostlink_set_side_protocol(const hostlink_side_t *p)
+ 	side = p;
+ }
+ 
++// Open Radio: the serial audio codec's registration (CONFIG_USRP_SERIAL), the second side protocol
++void hostlink_set_side_protocol2(const hostlink_side_t *p)
++{
++	side2 = p;
++}
++
+ void hostlink_set_tnc(const hostlink_tnc_t *t)
+ {
+ 	tnc = t;
+@@ -243,7 +253,8 @@ static bool framer_idle(void)
+ static size_t feed_mmdvm(const uint8_t *buf, size_t len, uint32_t now)
+ {
+ 	for (size_t i = 0; i < len; i++) {
+-		if ((i > 0) && (side != NULL) && (buf[i] == side->start) && framer_idle()) {
++		if ((i > 0) && framer_idle() &&
++		    (((side != NULL) && (buf[i] == side->start)) || ((side2 != NULL) && (buf[i] == side2->start)))) {
+ 			return i;
+ 		}
+ 		uint32_t junk = framer.junk + framer.skipped;
+@@ -260,16 +271,27 @@ static size_t feed_mmdvm(const uint8_t *buf, size_t len, uint32_t now)
+ }
+ #endif	// CONFIG_HOTSPOT
+ 
+-// Bytes of the side protocol at the start of buf, if they are its own (see hostlink.h for where a frame may start)
+-static size_t side_take(const uint8_t *buf, size_t len, uint32_t now, bool new_request)
++// Bytes of a side protocol at the start of buf, if they are its own (see hostlink.h for where a frame may start).
++// Open Radio: two of them now, the debug link and the serial audio codec (side2): either owns the first byte at a
++// request boundary, and a frame already in progress belongs to its own side. *taken (may be NULL) gets the one
++// whose frame it was, so the caller asks it about the frame's end
++static size_t side_take(const uint8_t *buf, size_t len, uint32_t now, bool new_request, const hostlink_side_t **taken)
+ {
+-	if (side == NULL) {
++	const hostlink_side_t *s = NULL;
++
++	if ((side != NULL) && side->in_frame(now)) {
++		s = side;
++	} else if ((side2 != NULL) && side2->in_frame(now)) {
++		s = side2;
++	} else if ((side != NULL) && (buf[0] == side->start)) {
++		s = side;
++	} else if ((side2 != NULL) && (buf[0] == side2->start)) {
++		s = side2;
++	}
++	if (s == NULL) {
+ 		return 0;
+ 	}
+-	if (!side->in_frame(now)) {
+-		if (buf[0] != side->start) {
+-			return 0;
+-		}
++	if (!s->in_frame(now)) {
+ 		switch (mode) {
+ 		case HOSTLINK_HOTSPOT:
+ #if CONFIG_HOTSPOT
+@@ -292,7 +314,10 @@ static size_t side_take(const uint8_t *buf, size_t len, uint32_t now, bool new_r
+ 			break;
+ 		}
+ 	}
+-	return side->feed(buf, len, now);
++	if (taken != NULL) {
++		*taken = s;
++	}
++	return s->feed(buf, len, now);
+ }
+ 
+ // The other protocols: returns the bytes taken (all of them, except in hotspot mode before a side frame)
+@@ -337,10 +362,11 @@ static void dispatch(const uint8_t *buf, size_t len, uint32_t now)
+ 
+ 	last_byte_ms = now;
+ 	while (len > 0) {
+-		size_t n = side_take(buf, len, now, new_request);
++		const hostlink_side_t *sd = NULL;
++		size_t n = side_take(buf, len, now, new_request, &sd);
+ 
+ 		if (n > 0) {
+-			side_ended = !side->in_frame(now);
++			side_ended = !sd->in_frame(now);
+ 			new_request = side_ended;	// what follows a side frame starts a new request
+ 		} else {
+ 			side_ended = false;
+@@ -370,7 +396,7 @@ bool ppp_foreign_start(uint8_t b)
+ {
+ 	uint8_t lower = (uint8_t)(b | 0x20);
+ 
+-	return ((side != NULL) && (b == side->start)) ||
++	return ((side != NULL) && (b == side->start)) || ((side2 != NULL) && (b == side2->start)) ||
+ #if CONFIG_HOTSPOT
+ 	       ((b == MMDVM_FRAME_START) && hotspot_allowed) ||
+ #endif
+@@ -568,6 +594,10 @@ static void hostlink_task(void *arg)
+ #endif
+ #if CONFIG_CPS_FAST
+ 		cps_fast_tick(now);		// the fast codeplug protocol: session time-out, a commit's next sector
++#endif
++#if CONFIG_USRP_SERIAL
++		usrp_serial_poll(now, port->connected());	// Open Radio: the serial audio session's heartbeat,
++								// preemption and a dropped port (usbaudio/usrp_serial.c)
+ #endif
+ 		usb_switch_now();
+ #if CONFIG_NET_PPP
+@@ -640,6 +670,9 @@ void hostlink_start(void)
+ #elif CONFIG_STUB_ENTRY
+ 	stub_entry_start();	// the stub entry's own listener on the same framing (docs/spec/stub-entry.md)
+ #endif
++#if CONFIG_USRP_SERIAL
++	usrp_serial_start();	// Open Radio: the serial audio side protocol, beside the debug link
++#endif
+ #if CONFIG_APRS
+ 	aprs_host_start();	// registers the KISS TNC
+ #endif
+diff --git a/core/hostlink/hostlink.h b/core/hostlink/hostlink.h
+index ca6cd18..2ab7ea3 100644
+--- a/core/hostlink/hostlink.h
++++ b/core/hostlink/hostlink.h
+@@ -91,6 +91,10 @@ typedef struct {
+ 	bool (*in_frame)(uint32_t now_ms);
+ } hostlink_side_t;
+ void hostlink_set_side_protocol(const hostlink_side_t *side);
++// Open Radio: the second side protocol (the serial audio codec, CONFIG_USRP_SERIAL), registered beside the debug
++// link and recognized exactly where its frames are (docs/design/OR-E-network-radio.md 5): one more beside it,
++// never a third registration path
++void hostlink_set_side_protocol2(const hostlink_side_t *side);
+ // The TNC protocol (KISS for APRS): claims says whether a request starting with byte b is its own (checked in idle
+ // mode at a request boundary); feed takes its bytes; in_frame says a frame is in progress (side protocol frames wait);
+ // output copies bytes it has for the host (idle and TNC modes, every pass), 0 when none. Host link task only
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index bbc419f..6fe6b38 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -508,6 +508,9 @@ typedef struct {
+ 	bool tx_auto;		// that TX is the radio's own, not the user's: a data list (ARS, an ACK), a roaming probe, an
+ 				// APRS beacon. It doesn't light the screen (radio_view_wakes)
+ 	bool aprs_tx;		// APRS has keyed the FM transmitter; the channel in ch is not the one on air
++	bool host_audio;	// Open Radio: this transmission is a host audio session's (serial USRP): its audio, not
++				// the microphone. The UI shows it (ui_screens' TX pill), and the session watches it - taken over
++				// by a local PTT it answers preempted and refuses host TX until the key releases (OR-E 4-5)
+ 	uint32_t last_tx_ms;	// hal_millis() when the last transmission began, 0 = none yet
+ 	uint16_t tot_s;		// TX time-out, 0 = none
+ 	uint32_t last_rx_ms;	// hal_millis() at the end of the last reception, 0 = none yet
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index b5ae71c..8eca2a6 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -60,7 +60,7 @@
+ #if CONFIG_M17
+ #include "m17/m17_voice.h"	// M17 voice (docs/spec/m17.md 6): the beep mixer
+ #endif
+-#if CONFIG_NET_USRP || CONFIG_APRS_RX
++#if CONFIG_NET_USRP || CONFIG_APRS_RX || CONFIG_USRP_SERIAL
+ #include "usbaudio/audio_mux.h"	// the PCM stream shared with a host audio session and APRS
+ #endif
+ #if CONFIG_DMR_DATA_CORE
+@@ -8150,7 +8150,7 @@ static void air_poll_tx(radio_sm_t *sm, uint32_t now_ms)
+ 
+ static void fm_key(radio_sm_t *sm, uint32_t now_ms)
+ {
+-#if CONFIG_NET_USRP
++#if CONFIG_NET_USRP || CONFIG_USRP_SERIAL
+ 	// The host's audio replaces the microphone: never key without a way to send it
+ 	const hal_audio_tap_t *tap = board.audio_tap;
+ 	if (sm->host_audio && (tap == NULL || tap->fm_tx_inject == NULL)) {
+@@ -8177,7 +8177,7 @@ static void fm_key(radio_sm_t *sm, uint32_t now_ms)
+ 		deny(sm, board_refusal());
+ 		return;
+ 	}
+-#if CONFIG_NET_USRP
++#if CONFIG_NET_USRP || CONFIG_USRP_SERIAL
+ 	// The board ends the injection itself at tx_off() / rx()
+ 	if (sm->host_audio && !tap->fm_tx_inject(audio_mux_fm_pull, AUDIO_TAP_VOICE)) {
+ 		board.radio->tx_off();
+@@ -8433,6 +8433,7 @@ static void ptt_release(radio_sm_t *sm, bool roger, uint32_t now_ms)
+ 	sm->satellite_arm_end_ms = 0u;
+ #endif
+ 	sm->ptt = false;
++	sm->view.host_audio = false;	// Open Radio: whatever keyed it, the transmission is over
+ #if CONFIG_VOX
+ 	sm->vox_release_ms = now_ms ? now_ms : 1;
+ #endif
+@@ -9619,7 +9620,7 @@ static void reload(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ }
+ 
+-#if CONFIG_NET_USRP
++#if CONFIG_NET_USRP || CONFIG_USRP_SERIAL
+ // A host transmission whose audio stopped coming ends here too: the network service's own watchdog doesn't run while
+ // the USB link isn't in network mode (a personality switch mid-transmission)
+ static void host_audio_watch(radio_sm_t *sm, uint32_t now_ms)
+@@ -9641,7 +9642,7 @@ static void host_audio_watch(radio_sm_t *sm, uint32_t now_ms)
+ // The PCM stream the radio's own users (beeps, DMR voice) take: the board's, shared with a host audio session
+ static const hal_audio_t *pcm_audio(void)
+ {
+-#if CONFIG_NET_USRP || CONFIG_APRS_RX
++#if CONFIG_NET_USRP || CONFIG_APRS_RX || CONFIG_USRP_SERIAL
+ 	return audio_mux_wrap(board.audio);
+ #else
+ 	return board.audio;
+@@ -11738,11 +11739,26 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		if (req->arg != 0) {
+ 			if (!sm->ptt) {
+ 				sm->host_audio = req->arg == 2;	// a transmission keeps the source it started with
+-#if CONFIG_NET_USRP
++				sm->view.host_audio = sm->host_audio;	// Open Radio: the UI and the session see whose TX it is
++#if CONFIG_NET_USRP || CONFIG_USRP_SERIAL
+ 				sm->host_pushes = audio_mux_host_pushes();
+ 				sm->host_push_ms = now_ms;
+ #endif
+ 			}
++#if CONFIG_USRP_SERIAL
++			// Open Radio: a local PTT during a host audio transmission takes it over: the microphone is the source from
++			// here on, and the session answers preempted until the key releases (OR-E 4-5)
++			if (req->arg == 1 && sm->ptt && sm->host_audio) {
++				sm->host_audio = false;
++				sm->view.host_audio = false;
++				audio_mux_host_tx(false, false);
++				const hal_audio_tap_t *tap = board.audio_tap;
++				if (sm->view.state == RS_TX && sm->view.ch.mode == RADIO_MODE_FM && tap != NULL && tap->fm_tx_inject != NULL) {
++					(void)tap->fm_tx_inject(NULL, AUDIO_TAP_VOICE);	// the microphone again
++				}
++				changed(sm);
++			}
++#endif
+ #if CONFIG_FM_TX_TONES
+ 			bool was_tx = sm->view.state == RS_TX && !sm->view.tx_auto;	// the radio's own transmission is not the user's key-up
+ #endif
+@@ -12767,10 +12783,10 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ #if CONFIG_VIBRATE
+ 	vibe_service(now_ms, board.power != NULL ? board.power->vibrate : NULL);
+ #endif
+-#if CONFIG_NET_USRP || CONFIG_APRS_RX
++#if CONFIG_NET_USRP || CONFIG_APRS_RX || CONFIG_USRP_SERIAL
+ 	audio_mux_service(now_ms);	// the stream for a host audio session or APRS (after the beep: it may have stopped it)
+ #endif
+-#if CONFIG_NET_USRP
++#if CONFIG_NET_USRP || CONFIG_USRP_SERIAL
+ 	host_audio_watch(sm, now_ms);
+ #endif
+ #if RADIO_MDC_RX
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 4305088..114e54e 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -771,7 +771,7 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ #endif
+ 	switch (st) {
+ 	case RS_RX: word = "RX"; pbg = ui_col.rx; pfg = colored_pill_fg(); break;
+-	case RS_TX: word = v->aprs_tx ? "TX APRS" : "TX"; pbg = ui_col.tx; break;
++	case RS_TX: word = v->aprs_tx ? "TX APRS" : v->host_audio ? "TX HOST" : "TX"; pbg = ui_col.tx; break;
+ 	case RS_TX_DENIED: word = TR(TOP_STATE_NO_TX, "NO TX"); pbg = ui_col.warn; pfg = colored_pill_fg(); break;
+ 	default: break;
+ 	}
+diff --git a/core/usbaudio/audio_mux.c b/core/usbaudio/audio_mux.c
+index 3855c4a..f07e32e 100644
+--- a/core/usbaudio/audio_mux.c
++++ b/core/usbaudio/audio_mux.c
+@@ -17,6 +17,8 @@ static bool running;				// the board's stream runs (radio task)
+ static volatile audio_mux_rx_t host_rx;
+ static volatile bool host_tx_dmr;
+ #define host_rx_on	(host_rx != AUDIO_MUX_RX_OFF)
++static const audio_mux_pump_t *pump;	// the board's FM receive copy (audio_mux.h): a session's INPUT, not the stream
++static bool pump_on;			// its start answered true: the radio task pumps
+ static uint32_t retry_ms;
+ static bool retry_armed;
+ 
+@@ -24,13 +26,14 @@ static int16_t rx_ring[AUDIO_MUX_RX_CAP];
+ static volatile uint32_t rx_wr, rx_rd;		// free-running: the audio task writes, the host task reads
+ static pcm_slip_t slip;
+ static int16_t host_mic[AUDIO_BLOCK_SAMPLES];
++#define host_wants_stream()	(host_rx_on && (pump == NULL || host_rx != AUDIO_MUX_RX_INPUT))	// INPUT from a pump needs no stream
+ #if CONFIG_APRS_RX
+ static volatile bool aprs_on;
+ static int16_t aprs_ring[AUDIO_MUX_APRS_CAP];
+ static volatile uint32_t aprs_wr, aprs_rd;	// the audio task writes, the radio task reads
+-#define stream_wanted	(host_rx_on || aprs_on)
++#define stream_wanted	(host_wants_stream() || aprs_on)
+ #else
+-#define stream_wanted	host_rx_on
++#define stream_wanted	host_wants_stream()
+ #endif
+ static audio_mux_stats_t st;
+ 
+@@ -83,8 +86,10 @@ static void block(const int16_t *mic, int16_t *spk, void *ctx)
+ 	if (src == AUDIO_MUX_RX_SILENT) {
+ 		static const int16_t silence[AUDIO_BLOCK_SAMPLES];
+ 		rx_put(silence, AUDIO_BLOCK_SAMPLES);
+-	} else if (src != AUDIO_MUX_RX_OFF) {
+-		rx_put(src == AUDIO_MUX_RX_OUTPUT ? spk : mic, AUDIO_BLOCK_SAMPLES);
++	} else if (src == AUDIO_MUX_RX_OUTPUT) {
++		rx_put(spk, AUDIO_BLOCK_SAMPLES);
++	} else if (src == AUDIO_MUX_RX_INPUT && pump == NULL) {
++		rx_put(mic, AUDIO_BLOCK_SAMPLES);	// a board whose stream input carries FM receive audio (no pump set)
+ 	}
+ }
+ 
+@@ -203,6 +208,15 @@ uint32_t audio_mux_host_tx_fill(void)
+ 	return pcm_slip_fill(&slip);
+ }
+ 
++void audio_mux_pump_set(const audio_mux_pump_t *p)
++{
++	if (pump_on) {	// nobody registers mid-session: the board init's call is the only one
++		pump->stop();
++		pump_on = false;
++	}
++	pump = p;
++}
++
+ #if CONFIG_APRS_RX
+ // --- APRS (radio task) ---
+ 
+@@ -214,6 +228,11 @@ void audio_mux_aprs_rx(bool on)
+ 	aprs_on = on;
+ }
+ 
++bool audio_mux_aprs_listening(void)
++{
++	return aprs_on;
++}
++
+ uint32_t audio_mux_aprs_read(int16_t *pcm, uint32_t n)
+ {
+ 	uint32_t avail = aprs_wr - aprs_rd;
+@@ -237,6 +256,23 @@ void audio_mux_service(uint32_t now_ms)
+ 	if (hw == NULL) {
+ 		return;
+ 	}
++	// The board's FM receive pump (audio_mux.h): taken and given back here, in the radio task only. The ring's one
++	// producer at a time holds: with a pump set the stream's blocks never add to it (block, above)
++	if (pump != NULL && host_rx == AUDIO_MUX_RX_INPUT) {
++		if (!pump_on) {
++			pump_on = pump->start();
++		}
++		if (pump_on) {
++			// Bounded per poll: a pump that never runs dry fills the ring to its cap, the rest waits for the next
++			static int16_t tap_blk[128];
++			for (uint32_t n, i = 0; i < AUDIO_MUX_RX_CAP / 128u && (n = pump->pump(tap_blk, 128)) > 0; i++) {
++				rx_put(tap_blk, n);
++			}
++		}
++	} else if (pump_on) {
++		pump_on = false;
++		pump->stop();
++	}
+ 	if (stream_wanted && !running) {
+ 		if (retry_armed && (now_ms - retry_ms) < AUDIO_MUX_RETRY_MS) {
+ 			return;
+@@ -282,6 +318,8 @@ void audio_mux_reset(void)
+ 	running = false;
+ 	host_rx = AUDIO_MUX_RX_OFF;
+ 	host_tx_dmr = false;
++	pump = NULL;
++	pump_on = false;
+ 	retry_armed = false;
+ 	rx_wr = rx_rd = 0;
+ #if CONFIG_APRS_RX
+diff --git a/core/usbaudio/audio_mux.h b/core/usbaudio/audio_mux.h
+index e0b1352..3fa955c 100644
+--- a/core/usbaudio/audio_mux.h
++++ b/core/usbaudio/audio_mux.h
+@@ -7,7 +7,9 @@
+  * either side wants it and calls their callback from its own. The host side gets:
+  *
+  *   - receive audio: in FM the stream's input on boards with AUDIO_TAP_FM_RX (silence on the others: their stream's
+- *     input is the microphone), in DMR its output (the decoded voice), in a ring the host task reads;
++ *     input is the microphone), in DMR its output (the decoded voice), in a ring the host task reads. On a board
++ *     whose FM receive audio doesn't ride the stream (an HR_C7000 radio: the modem's own copy in its RX RAM,
++ *     fm_rx_audio.c) the tap registers an audio_mux_pump_t instead and the ring is filled by the radio task;
+  *   - transmit audio: a jitter buffer (pcm_slip) the host task fills (audio_mux_host_push). In DMR, while the host
+  *     transmits, its samples replace the microphone's on the way to the encoder; in FM the board pulls them through
+  *     hal_audio_tap_t.fm_tx_inject (audio_mux_fm_pull).
+@@ -67,11 +69,30 @@ uint32_t audio_mux_host_tx_fill(void);
+ uint32_t audio_mux_host_pushes(void);
+ #define AUDIO_MUX_HOST_STALE_MS	1000u
+ 
++// A board whose FM receive audio does not ride the stream's input — an HR_C7000 radio, where it is the modem's own
++// copy of its demodulated audio at its own cadence (fm_rx_audio.c), not the codec's microphone samples. The board's
++// tap registers one (audio_mux_pump_set, board init) and the mux serves a session's AUDIO_MUX_RX_INPUT from it:
++// start runs once when that source begins, pump every audio_mux_service poll to move samples into the session's
++// receive ring (the same ring the stream's input feeds, never a second one), stop when the source changes or the
++// session ends. With one registered the session's INPUT never comes from the stream — the mux keeps the stream
++// running only for its other sources — so the ring keeps its one producer at a time. A start that answers false is
++// retried on the next poll and the ring stays silent meanwhile. The pump reads the board's own copy: gating it (an
++// unsquelched copy is full-scale noise) and keeping it drained are the board's business, in its pump
++typedef struct {
++	bool (*start)(void);
++	uint32_t (*pump)(int16_t *pcm, uint32_t max);	// samples written to pcm, 0 = none for the session
++	void (*stop)(void);
++} audio_mux_pump_t;
++void audio_mux_pump_set(const audio_mux_pump_t *pump);
++
+ // APRS receive audio (radio task): on keeps the stream running and fills a ring of its own with the stream's input
+ // (FM receive audio on boards with AUDIO_TAP_FM_RX); read takes up to n samples, returns how many
+ #define AUDIO_MUX_APRS_CAP	1024u	// samples (128 ms), power of two
+ void audio_mux_aprs_rx(bool on);
+ uint32_t audio_mux_aprs_read(int16_t *pcm, uint32_t n);
++// Open Radio: the APRS monitor is listening on the stream's input (the serial audio session mutes its
++// receive forwarding while it is - silence, not its audio; OR-E 5)
++bool audio_mux_aprs_listening(void);
+ 
+ // Radio task: start or stop the board's stream as the host side needs (every poll)
+ void audio_mux_service(uint32_t now_ms);
+diff --git a/core/usbaudio/fm_tx_scale.h b/core/usbaudio/fm_tx_scale.h
+new file mode 100644
+index 0000000..621b7cc
+--- /dev/null
++++ b/core/usbaudio/fm_tx_scale.h
+@@ -0,0 +1,53 @@
++// Open Radio. License: see repository (undecided).
++// The host FM transmit audio's level scaling (plan row 18, docs/spec/hardware-dm32.md 9.2): the board consumes the
++// tap's published fm_tx_nominal_peak (hal/hal_audio_tap.h) and scales the host's samples where they enter the FM
++// path and only there — the microphone, the DMR encoder and every other reader of the shared host buffer keep
++// their own levels. The anchor is speech level: -20 dBFS of the u-law codec's full scale (peak 3212 of 32124,
++// usrp.c's decode ceiling) maps to the published peak, so a host sending -20 dBFS speech deviates nominally —
++// 3.0 kHz at 25 kHz, 1.5 kHz at 12.5 kHz (the narrow channels' nominal is half). x256 fixed point: exact at the
++// anchor, within 0.005 % of the ideal ratio elsewhere.
++//
++//   input dBFS:   0 dBFS        -20 dBFS                -40 dBFS
++//   sent, 25 kHz: 26603         2660 = nominal (3.0 kHz)   266
++//   sent, 12.5k:  13301         1330 = nominal (1.5 kHz)   133
++//
++// A 0 dBFS input still over-deviates ~10x: the scale anchors speech, it is not a limiter — and the FIFO's ring
++// play bypasses the mic's FM limiter (measured, modem-hrc7000.md 8.4), so the level discipline is the host's
++#ifndef OR_FM_TX_SCALE_H
++#define OR_FM_TX_SCALE_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++// The u-law decode's full scale (usrp.c: segment 7, ULAW_BIAS 132 -> 32124): 0 dBFS as the radio receives it
++#define FM_TX_ULAW_FULL		32124
++
++// The gain a board applies to its host FM transmit audio, x256: the published peak at -20 dBFS — 2560 = 256 x 10,
++// the 20 dB of headroom over the full scale — and half of that on the narrow channels. A peak the board doesn't
++// know (hal_audio_tap.h: 0) leaves the level the host's own (1.0)
++static inline int32_t fm_tx_gain_x256(int16_t nominal_peak, bool wide)
++{
++	if (nominal_peak <= 0) {
++		return 256;
++	}
++	int32_t x2560 = (int32_t)nominal_peak * 2560;
++	if (!wide) {
++		x2560 >>= 1;	// the narrow channels' nominal deviation is half
++	}
++	return (x2560 + FM_TX_ULAW_FULL / 2) / FM_TX_ULAW_FULL;
++}
++
++// Scale n samples in place by the gain, to the nearest (the anchor lands exactly on both signs): this path's own
++// copy of the audio — nothing else sees the scaled samples. A gain above 1.0 (a board publishing a peak over a tenth
++// of full scale) saturates at the int16 range instead of wrapping into the opposite sign, which on air would be a
++// full-scale click rather than a loud clip. The dm32's 2660 never reaches it
++static inline void fm_tx_apply(int16_t *pcm, uint16_t n, int32_t gain_x256)
++{
++	for (uint16_t i = 0; i < n; i++) {
++		int32_t v = ((int32_t)pcm[i] * gain_x256 + 128) >> 8;
++
++		pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
++	}
++}
++
++#endif
+diff --git a/core/usbaudio/usrp_serial.c b/core/usbaudio/usrp_serial.c
+new file mode 100644
+index 0000000..0e0c362
+--- /dev/null
++++ b/core/usbaudio/usrp_serial.c
+@@ -0,0 +1,808 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The serial audio codec (usrp_serial.h, docs/design/OR-E-network-radio.md). Modeled on the debug link's frame
++// parser (core/debuglink/dl_frame.c): the same CRC, the same one-frame-per-call return, the same 200 ms drop of a
++// stale partial frame — so the host link's dispatch treats the two side protocols alike
++#include "usbaudio/usrp_serial.h"
++
++#include <string.h>
++
++#include "debuglink/dl_frame.h"	// dl_crc16: one CRC-16/CCITT-FALSE serves both side protocols
++#include "usbaudio/usrp.h"		// the datagram this framing carries: USRP_HEADER_LEN, USRP_ULAW_LEN, the types
++#if CONFIG_USRP_SERIAL
++#include "hostlink/hostlink_view.h"	// hostlink_view: the host link task's copy of the radio view
++#include "radio/radio.h"			// radio_get_view, RS_*
++#include "usbaudio/audio_mux.h"		// the stream the session shares with the radio's own users
++#include "board.h"				// board.audio, board.audio_tap
++#if CONFIG_BEEP
++#include "radio/beep.h"			// beep_busy: a beep owns the receive audio while it plays
++#endif
++#endif
++
++_Static_assert(USRPS_ARENA_BYTES >= USRPS_MAX_PAYLOAD, "the arena holds one whole frame's payload");
++
++enum { S_NOISE, S_LEN0, S_LEN1, S_DATA, S_CRC0, S_CRC1 };
++
++static uint32_t get32be(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++
++void usrps_init(usrps_parser_t *p)
++{
++	memset(p, 0, sizeof *p);
++	p->state = S_NOISE;
++}
++
++static void reset(usrps_parser_t *p)
++{
++	p->state = S_NOISE;
++	p->len = p->got = 0;
++}
++
++bool usrps_in_frame(usrps_parser_t *p, uint32_t now_ms)
++{
++	if (p->state == S_NOISE) {
++		return false;
++	}
++	if (now_ms - p->last_ms > USRPS_FRAME_TIMEOUT_MS) {
++		p->stats.timeouts++;
++		reset(p);
++		return false;
++	}
++	return true;
++}
++
++// A payload the CRC vouched for: decide what it is and whether it holds together. Returns the result of the frame,
++// and fills f when it is USRPS_RES_FRAME (never a partial application)
++static usrps_result_t classify(usrps_parser_t *p, const uint8_t *payload, uint16_t len)
++{
++	const bool audio = (len > 0) && (payload[0] == 'U');	// "USRP" starts 0x55; no session frame can
++
++	if (audio) {
++		if ((len < USRP_HEADER_LEN) || (memcmp(payload, "USRP", 4) != 0)) {
++			p->stats.bad_magic++;
++			return USRPS_RES_BAD_MAGIC;
++		}
++		uint32_t type = get32be(payload + 20);
++
++		if (type != USRP_TYPE_VOICE_ULAW) {	// PCM and the rest are legal on UDP, refused here (OR-E 3)
++			p->stats.bad_type++;
++			return USRPS_RES_BAD_TYPE;
++		}
++		bool keyup = get32be(payload + 12) != 0;
++
++		// Keyed carries all 160 mu-law bytes; unkeyed takes the header-only end-of-transmission marker or the
++		// full 192-byte form (the squelch tail)
++		if ((len == USRP_ULAW_LEN) || ((len == USRP_HEADER_LEN) && !keyup)) {
++			usrps_frame_t *f = &p->frame;
++
++			f->kind = USRPS_AUDIO;
++			f->sid = 0;
++			f->seq = get32be(payload + 4);
++			f->memory = get32be(payload + 8);
++			f->talkgroup = get32be(payload + 16);
++			f->type = type;
++			f->mpxid = get32be(payload + 24);
++			f->keyup = keyup;
++			f->samples = (len == USRP_ULAW_LEN) ? USRP_FRAME_SAMPLES : 0;
++			f->plen = len;
++			f->payload = payload;
++			return USRPS_RES_FRAME;
++		}
++		p->stats.bad_length++;
++		return USRPS_RES_BAD_LENGTH;
++	}
++
++	// A session frame: the id, then TLVs to the end. A TLV that runs past the payload rejects the frame; an
++	// unknown id is consumed and skipped, for the frames the future adds (OR-E 4)
++	uint8_t sid = len > 0 ? payload[0] : 0;
++
++	if ((sid < USRPS_ID_ENTER) || (sid > USRPS_ID_ERROR)) {
++		p->stats.bad_frame++;
++		return USRPS_RES_BAD_FRAME;
++	}
++	uint16_t off = 1;
++
++	while (off < len) {
++		if ((uint32_t)off + 2u > len) {
++			p->stats.bad_frame++;
++			return USRPS_RES_BAD_FRAME;
++		}
++		uint8_t vlen = payload[off + 1];
++
++		if ((uint32_t)off + 2u + vlen > len) {
++			p->stats.bad_frame++;	// the TLV runs past the payload end
++			return USRPS_RES_BAD_FRAME;
++		}
++		off = (uint16_t)(off + 2u + vlen);
++	}
++	usrps_frame_t *f = &p->frame;
++
++	f->kind = USRPS_SESSION;
++	f->sid = sid;
++	f->samples = 0;
++	f->plen = len;
++	f->payload = payload;
++	return USRPS_RES_FRAME;
++}
++
++size_t usrps_feed(usrps_parser_t *p, const uint8_t *buf, size_t len, uint32_t now_ms, usrps_frame_t *out)
++{
++	(void)usrps_in_frame(p, now_ms);	// drop a stale partial frame first
++	if (out != NULL) {
++		out->result = USRPS_RES_NONE;
++	}
++	p->last_ms = now_ms;
++	for (size_t i = 0; i < len; i++) {
++		uint8_t b = buf[i];
++
++		switch (p->state) {
++		case S_NOISE:
++			if (b != USRPS_START) {
++				p->stats.noise++;	// line noise between frames, dropped one at a time (OR-E 2)
++				break;
++			}
++			p->state = S_LEN0;
++			break;
++		case S_LEN0:
++			p->len = b;
++			p->crc = dl_crc16(DL_CRC_INIT, &b, 1);
++			p->state = S_LEN1;
++			break;
++		case S_LEN1:
++			p->len |= (uint16_t)(b << 8);
++			p->crc = dl_crc16(p->crc, &b, 1);
++			if (p->len > USRPS_MAX_PAYLOAD) {
++				// Refuse at the length field: the 0xA6 and its two length bytes are taken, and what
++				// follows is left to whoever owns it — it may be another protocol's bytes (OR-E 2)
++				p->stats.too_long++;
++				if (out != NULL) {
++					out->result = USRPS_RES_TOO_LONG;
++				}
++				reset(p);
++				return i + 1;
++			}
++			p->got = 0;
++			p->state = p->len > 0 ? S_DATA : S_CRC0;
++			break;
++		case S_DATA:
++			p->arena[p->got++] = b;
++			p->crc = dl_crc16(p->crc, &b, 1);
++			if (p->got == p->len) {
++				p->state = S_CRC0;
++			}
++			break;
++		case S_CRC0:
++			p->got = b;	// the CRC's low byte, kept here
++			p->state = S_CRC1;
++			break;
++		case S_CRC1: {
++			uint16_t rx = (uint16_t)(p->got | (b << 8));
++
++			if (rx != p->crc) {
++				// Consumed whole — the length was needed to find the end — and counted; the next
++				// byte is a fresh start. A corrupted keyup frame can never yield a keyed state
++				p->stats.bad_crc++;
++				if (out != NULL) {
++					out->result = USRPS_RES_BAD_CRC;
++				}
++				reset(p);	// back to noise: without this the parser stays mid-frame and eats the
++						// stream one byte per call — a bad frame would shred a 50/s keyed stream
++				return i + 1;
++			}
++			usrps_result_t r = classify(p, p->arena, p->len);
++
++			p->frame.result = r;
++			if (r == USRPS_RES_FRAME) {
++				p->stats.frames++;	// delivered frames only: a refusal is its own counter
++			}
++			reset(p);	// after classify: it reads the frame out of the arena, and the taken frame's
++					// payload points there until the next feed starts one
++			if (out != NULL) {
++				*out = p->frame;
++			}
++			return i + 1;	// one frame per call: the caller looks at what follows
++		}
++		default:
++			reset(p);
++			return i;
++		}
++	}
++	return len;
++}
++
++size_t usrps_frame(uint8_t *out, size_t cap, const uint8_t *payload, uint16_t len)
++{
++	if (cap < (size_t)len + 5u) {
++		return 0;
++	}
++	out[0] = USRPS_START;
++	out[1] = (uint8_t)len;
++	out[2] = (uint8_t)(len >> 8);
++	memcpy(out + 3, payload, len);
++	uint16_t crc = dl_crc16(dl_crc16(DL_CRC_INIT, out + 1, 2), payload, len);
++
++	out[3 + len] = (uint8_t)crc;
++	out[3 + len + 1] = (uint8_t)(crc >> 8);
++	return (size_t)len + 5u;
++}
++
++#if CONFIG_USRP_SERIAL
++// --- the host link's second side protocol: the codec registered beside the debug link (hostlink.h), and its ---
++// --- session layer: Enter / Leave / Status, the arbitration and the stable error codes (OR-E 4-5) ---
++
++static usrps_parser_t usrps;
++
++// The session (OR-E 4). Everything here runs in the host link task: the side protocol's feed, the poll below and
++// the hostlink_write replies
++typedef struct {
++	bool open;
++	uint8_t mode;			// USRPS_MODE_*, the session's mode
++	bool host_tx;			// the host holds the transmitter (usrp_serial_host_ptt)
++	bool preempted;			// the local operator has the radio: Status reports preempted until the key releases
++	bool connected;			// the port's connected() as last seen (a drop ends the session)
++	bool cos;			// the last Status's COS, for change emission
++	uint8_t state, reason;		// ... and its STATE and REASON
++	uint32_t bad_at_enter;		// the parser's refused-frame sum when the session began (BADF counts from here)
++	uint32_t status_ms;		// the last Status (the heartbeat: at least once a second while open)
++	uint32_t view_ms;		// the last radio view refresh
++	uint32_t reboot_ms;		// the last ERROR rebooted (at most one a second, OR-E 4)
++	uint32_t keyup_ms;		// the last keyed frame's time (the 300 ms watchdog, usrp.h's USRP rule, OR-E 6)
++	uint32_t push_ms;		// the last push's (the 1 s stale check: radio_sm's host_audio_watch, mirrored)
++	uint8_t reason_note;		// a forced unkey's reason (watchdog, tot, tx_inhibit): the next Status carries it once
++	bool keyup_armed;		// this transmission has seen a keyed frame: the 300 ms watchdog runs
++	bool push_armed;			// the stale clock has its baseline (a push, or the first poll past a key)
++	uint32_t tx_start_ms;		// the host key's first poll: the per-transmission cap (USRP_TX_MAX_MS) counts from here
++	bool tx_start_pending;		// a key has not had its first poll yet
++	bool host_keyup;			// the host's keyup level as last fed: edges key and unkey, a held level re-asks nothing
++	uint32_t tx_seq;			// the session's own sequence numbers, one per datagram toward the host (OR-E 3)
++	bool tx_keyed;			// a keyup-1 datagram is outstanding: the first closed-air block sends the squelch tail
++	uint32_t host_ms;		// Open Radio: the host's last STATUS heartbeat
++	bool heartbeat;			// ... and that this host sends one: silence then means it is gone
++} usrps_session_t;
++
++static usrps_session_t sess;
++#define HOST_IDLE_MS	5000u	// Open Radio: how long a heartbeating host may be silent
++
++// The frames the parser refused since the session began (BADF, OR-E 4): the dropped and timed-out frames, not the
++// noise bytes (those are not frames)
++static uint32_t bad_sum(void)
++{
++	const usrps_stats_t *s = &usrps.stats;
++
++	return s->bad_crc + s->too_long + s->bad_length + s->bad_type + s->bad_magic + s->bad_frame + s->timeouts;
++}
++
++// Where this session's receive audio comes from (usrp_net's rx_source is the model: DMR is the stream's output, the
++// decoded voice; FM is the stream's input, which is receive audio only through the tap Enter already proved)
++static audio_mux_rx_t rx_source(uint8_t mode)
++{
++	return mode == USRPS_MODE_DMR ? AUDIO_MUX_RX_OUTPUT : AUDIO_MUX_RX_INPUT;
++}
++
++// One framed payload to the host
++static void send_frame(const uint8_t *payload, uint16_t len)
++{
++	uint8_t out[USRPS_MAX_FRAME];
++	size_t n = usrps_frame(out, sizeof out, payload, len);
++
++	if (n != 0) {
++		hostlink_write(out, n);
++	}
++}
++
++// The live refusal Status reports (OR-E 4): the local operator's, or a forced unkey's note until that Status
++// says it
++static uint8_t live_reason(void)
++{
++	return sess.preempted ? USRPS_ERR_PREEMPTED : sess.reason_note;
++}
++
++// STATUS: the session's report (OR-E 4). The TLVs go out in ascending id order, all seven of them; REASON carries
++// the live refusal (preempted, or a forced unkey's note), never a stale one, and BADF counts the frames refused
++// since Enter
++static void send_status(void)
++{
++	uint8_t t[25];
++	uint8_t off = 0;
++	bool cos = sess.open && hostlink_view.state == RS_RX;
++	uint8_t state = !sess.open ? USRPS_ST_CLOSED : (sess.host_tx ? USRPS_ST_HOST_TX : USRPS_ST_OPEN);
++	uint8_t reason = live_reason();
++	uint32_t badf = sess.open ? bad_sum() - sess.bad_at_enter : 0;
++
++	t[off++] = USRPS_ID_STATUS;
++	t[off++] = USRPS_TLV_MODE;	t[off++] = 1;	t[off++] = sess.open ? sess.mode : 0;
++	t[off++] = USRPS_TLV_STATE;	t[off++] = 1;	t[off++] = state;
++	t[off++] = USRPS_TLV_COS;	t[off++] = 1;	t[off++] = cos ? 1 : 0;
++	t[off++] = USRPS_TLV_REASON;	t[off++] = 1;	t[off++] = reason;
++	t[off++] = USRPS_TLV_CODEC;	t[off++] = 1;	t[off++] = 0;				// mu-law 8 kHz: the only codec in v1 ("ulaw-8k")
++	t[off++] = USRPS_TLV_RXSRC;	t[off++] = 1;
++	t[off++] = !sess.open ? 0 : (sess.mode == USRPS_MODE_DMR ? 1 : 2);	// none / DMR decoded / FM tap
++	t[off++] = USRPS_TLV_BADF;	t[off++] = 4;
++	t[off++] = (uint8_t)badf;
++	t[off++] = (uint8_t)(badf >> 8);
++	t[off++] = (uint8_t)(badf >> 16);
++	t[off++] = (uint8_t)(badf >> 24);
++	send_frame(t, off);
++	sess.state = state;
++	sess.reason = reason;
++	sess.cos = cos;
++	sess.reason_note = 0;		// said once: the recovery is the next Status's own edge, as preempted's is
++}
++
++// ERROR: a refusal or a forced end, by its contracted code (OR-E 4)
++static void send_error(uint8_t code)
++{
++	uint8_t t[4];
++
++	t[0] = USRPS_ID_ERROR;
++	t[1] = USRPS_TLV_REASON;
++	t[2] = 1;
++	t[3] = code;
++	send_frame(t, sizeof t);
++}
++
++// A forced end of the host's transmission (todo 6, OR-E 6): the one unkey path, with the contracted reason in
++// the Status it sends
++static void unkey_reason(uint8_t code)
++{
++	sess.reason_note = code;
++	(void)usrp_serial_host_ptt(false);	// its Status carries the note once; send_status clears it
++}
++
++// The watchdogs' unkey: the host's keyup level is forgotten with the transmitter it stopped feeding — usrp_link
++// clears its keyed on timeout, so the frames that follow are a fresh request, not a held key. The radio's own
++// refusals (unkey_reason above) keep the level: a held key re-asks nothing, or the time-out would be defeated
++// the moment the radio reported it
++static void unkey_watchdog(void)
++{
++	sess.host_keyup = false;
++	unkey_reason(USRPS_ERR_WATCHDOG);
++}
++
++// --- the transmit path (OR-E 5): the receive audio to the host, one 20 ms µ-law datagram per block ---
++//
++// usrp_net's send_rx is the model: keyup = the receiver active (the squelch), one keyup-0 frame after it closes,
++// nothing while the air is quiet, and the mux's ring drained whatever else happens - the session's audio must
++// always be current, never backed up. Half duplex (D8): nothing out while the host transmits. Silence, not
++// their audio (OR-E 5): a beep or the APRS monitor owns the receive audio while it plays or listens, so those
++// frames carry µ-law silence. The datagrams queue toward the port here - the memory gate's USRPS_TX_FRAMES
++// x 192 B, the only buffer this side owns (the samples live in the mux's ring, never a second one): a port
++// slower than the audio finds the queue full and the oldest frame dropped and counted (tx_dropped) rather
++// than the queue grown. usrp_net reads its send budget in milliseconds and drops the backlog; this queues,
++// bounded, because a frame the port would not take is still worth a later try - up to the gate's 80 ms
++static struct {
++	uint8_t dat[USRPS_TX_FRAMES][USRP_ULAW_LEN];	// packed type-6 datagrams: the memory gate's 4 x 192 B
++	uint8_t rd, cnt;				// the oldest queued frame, and how many wait
++	uint16_t off;					// the head's framed bytes already on the wire (a partial write)
++	uint32_t frames, tx_dropped;		// every datagram queued, and drop-oldest's count
++} txq;
++
++_Static_assert(USRPS_MAX_FRAME == USRP_ULAW_LEN + 5u, "a queued datagram frames whole");
++
++// The queue empties when the session ends (nothing stale survives it, none after its final Status) and when the
++// host keys (D8: the backlog would play after the host's own transmission)
++static void txq_clear(void)
++{
++	txq.cnt = 0;
++	txq.off = 0;
++}
++
++// Queue one datagram: pcm NULL = µ-law silence (a beep, the APRS monitor, or the keyup-0 squelch tail). A full
++// queue drops its oldest, counted: the bounded latency is the memory gate's cut, and the newest 80 ms is the
++// audio the host wants. The head is fair game like any other slot - only a port already stalled mid-frame (a
++// dead flow control, past its own bounded wait) ever loses one that way, and the next frame resynchronizes the
++// host's parser
++static void txq_push(const int16_t *pcm, bool cos)
++{
++	if (txq.cnt == USRPS_TX_FRAMES) {
++		txq.rd = (uint8_t)((txq.rd + 1u) % USRPS_TX_FRAMES);
++		txq.cnt--;
++		txq.off = 0;		// the slot that becomes the head starts unwritten
++		txq.tx_dropped++;
++	}
++	usrp_header_t h = {
++		.seq = sess.tx_seq++, .memory = 0, .keyup = cos, .talkgroup = 0,
++		.type = USRP_TYPE_VOICE_ULAW, .mpxid = 0,
++	};
++
++	(void)usrp_pack(txq.dat[(txq.rd + txq.cnt) % USRPS_TX_FRAMES], USRP_ULAW_LEN, &h, pcm);
++	txq.cnt++;
++	txq.frames++;
++}
++
++// Give the port what it will take: the head is framed whole (start byte, length, payload, CRC) and a busy or
++// partial write leaves it for the next pass with its place kept - no frame is ever torn on the wire
++static void txq_drain(void)
++{
++	while (txq.cnt != 0) {
++		uint8_t line[USRPS_MAX_FRAME];
++		size_t n = usrps_frame(line, sizeof line, txq.dat[txq.rd], USRP_ULAW_LEN);
++
++		txq.off += (uint16_t)hostlink_write(line + txq.off, n - txq.off);
++		if (txq.off != n) {
++			break;			// the port is busy: the rest waits, the audio task is never stalled for it
++		}
++		txq.rd = (uint8_t)((txq.rd + 1u) % USRPS_TX_FRAMES);
++		txq.cnt--;
++		txq.off = 0;
++	}
++}
++
++// One pass of the audio: every whole 20 ms block the ring holds leaves it (read is the drain), and each either
++// becomes a datagram or is dropped by the air's own rules. The squelch tail (keyup 0, the closed air's first
++// block) is the only frame a quiet session sends
++static void send_rx(void)
++{
++	bool cos = !sess.host_tx && hostlink_view.state == RS_RX;
++	bool silent = usrp_serial_rx_suspended();
++
++	while (audio_mux_host_avail() >= USRP_FRAME_SAMPLES) {
++		int16_t pcm[USRP_FRAME_SAMPLES];
++
++		audio_mux_host_read(pcm, USRP_FRAME_SAMPLES);
++		if (cos || sess.tx_keyed) {		// keyed audio, the suspended silence, or the one squelch tail
++			txq_push(cos && !silent ? pcm : NULL, cos);
++			sess.tx_keyed = cos;
++		}
++	}
++	txq_drain();
++}
++
++// The Enter arbitration (OR-E 4-5, frozen in the vectors' session.errorCodes), coarsest first: the port's owner,
++// the build's audio, the radio on the air, then the request's own mode. Exposed for the host test
++uint8_t usrps_enter_refusal(const usrps_enter_t *e)
++{
++	if (e->mode != HOSTLINK_IDLE || e->network_mode) {
++		return USRPS_ERR_BUSY_PORT;	// a CPS session, hotspot, the TNC or PPP owns the port
++	}
++	if (!e->audio) {
++		return USRPS_ERR_NO_AUDIO;		// no PCM stream at all
++	}
++	if (e->local_tx) {
++		return USRPS_ERR_PREEMPTED;		// the radio transmits locally
++	}
++	if (e->mode_req < 0 || e->mode_req > USRPS_MODE_FM) {
++		return USRPS_ERR_UNSUPPORTED_MODE;	// no MODE TLV, or a value the contract does not define
++	}
++#if !CONFIG_DMR
++	if (e->mode_req == USRPS_MODE_DMR) {
++		return USRPS_ERR_UNSUPPORTED_MODE;	// a mode this build cannot do at all
++	}
++#endif
++#if !CONFIG_FM
++	if (e->mode_req == USRPS_MODE_FM) {
++		return USRPS_ERR_UNSUPPORTED_MODE;
++	}
++#endif
++	if (e->mode_req == USRPS_MODE_FM && !e->fm_tap) {
++		return USRPS_ERR_FM_UNAVAILABLE;	// FM needs the receive tap; DMR stays possible
++	}
++	return 0;
++}
++
++// End the session: host RX and TX off, the transmitter unkeyed — never audio_mux_reset(), which is for tests only
++// (it clears the board's stream pointer and would leave the radio without audio). reply: the final Status. The
++// unkey is the radio's only when it was ours: a preempted session's transmitter belongs to the local operator
++static void end_session(bool reply)
++{
++	txq_clear();			// no queued frame survives the session: nothing stale after its final Status
++	if (sess.host_tx) {
++		audio_mux_host_tx(false, false);
++		if (!sess.preempted) {
++			radio_req_ptt_host(false);
++		}
++		sess.host_tx = false;
++	}
++	if (sess.open) {
++		audio_mux_host_rx(AUDIO_MUX_RX_OFF);
++		sess.open = false;
++	}
++	sess.preempted = false;
++	sess.reason_note = 0;		// nothing pending: the next session's Status says reason 0
++	sess.host_keyup = false;		// ... and the host's keyup level starts over: its first keyed frame is an edge
++	sess.mode = USRPS_MODE_DMR;
++	if (reply) {
++		send_status();			// STATE closed
++	}
++}
++
++// Refresh the host link task's view copy, at the network session's own cadence (usrp_net VIEW_MS)
++static void refresh_view(uint32_t now_ms)
++{
++	if ((now_ms - sess.view_ms) >= 20u) {
++		sess.view_ms = now_ms;
++		radio_get_view(&hostlink_view);
++	}
++}
++
++// The radio transmits locally: not a host session's transmission (radio_sm's view.host_audio, OR-E 5)
++static bool local_tx(void)
++{
++	return hostlink_view.state == RS_TX && !hostlink_view.host_audio;
++}
++
++// The MODE TLV's value, -1 when the Enter carries none (an unknown TLV was skipped by the codec already)
++static int enter_mode(const usrps_frame_t *f)
++{
++	int mode = -1;
++	uint16_t off = 1;
++
++	while (off + 2u <= f->plen) {
++		uint8_t vlen = f->payload[off + 1];
++
++		if (f->payload[off] == USRPS_TLV_MODE && vlen == 1 && mode < 0) {
++			mode = f->payload[off + 2];		// the first one wins; the rest are forward-compatible noise
++		}
++		off = (uint16_t)(off + 2u + vlen);
++	}
++	return mode;
++}
++
++// A whole frame the codec handed up (OR-E 2's guarantees hold: it passed the CRC and the TLV walk)
++static void session_frame(const usrps_frame_t *f, uint32_t now_ms)
++{
++	if (f->kind == USRPS_AUDIO) {
++		if (!sess.open) {
++			if (sess.reboot_ms == 0 || now_ms - sess.reboot_ms >= 1000u) {	// the host missed the session's end
++				sess.reboot_ms = now_ms;
++				send_error(USRPS_ERR_REBOOTED);	// at most one a second, the samples dropped (OR-E 4)
++			}
++			return;
++		}
++		// The host's transmit audio (todo 6, OR-E 6). The keyup field is a level: its edges key and unkey
++		// through the one host PTT path, and a held level re-asks nothing — usrp_link's own rule — so a
++		// refused key is answered once per edge, never per frame. Every keyed frame refreshes the 300 ms
++		// watchdog's clock and, while the host holds the key, decodes into the jitter buffer. A keyup-0 frame
++		// unkeys at once; the 192-byte tail's samples are not for the air and none of them is pushed
++		if (f->keyup != sess.host_keyup) {
++			sess.host_keyup = f->keyup;
++			(void)usrp_serial_host_ptt(f->keyup);
++		}
++		if (f->keyup) {
++			sess.keyup_armed = true;	// this transmission has seen a keyed frame: the watchdog runs
++			sess.keyup_ms = now_ms;
++			if (sess.host_tx) {
++				int16_t pcm[USRP_FRAME_SAMPLES];
++				usrp_header_t h;
++				size_t samples = 0;
++
++				if (usrp_parse(f->payload, f->plen, &h, pcm, &samples) == USRP_PARSE_OK && samples != 0) {
++					audio_mux_host_push(pcm, samples);	// the shipped µ-law decode, the same table both ways
++					sess.push_ms = now_ms;		// the stale clock: the host's audio is flowing
++					sess.push_armed = true;
++				}
++			}
++		}
++		return;
++	}
++	switch (f->sid) {
++	case USRPS_ID_ENTER: {
++		radio_get_view(&hostlink_view);	// the arbitration reads the radio as it is now, not as the last poll saw it
++		sess.view_ms = now_ms;
++		usrps_enter_t e = {
++			.mode = hostlink_mode(),
++			.network_mode = hostlink_network_mode(),
++			.local_tx = local_tx(),
++			.audio = board.audio != NULL,
++			.fm_tap = board.audio_tap != NULL && (board.audio_tap->caps & AUDIO_TAP_FM_RX) != 0,
++			.mode_req = enter_mode(f),
++		};
++		uint8_t code = usrps_enter_refusal(&e);
++
++		if (code != 0) {
++			send_error(code);
++			break;
++		}
++		if (sess.open) {
++			end_session(false);	// Enter replaces (a page reload must not lock the radio out)
++		}
++		sess.open = true;
++		sess.heartbeat = false;
++		sess.mode = (uint8_t)e.mode_req;
++		sess.preempted = false;
++		sess.bad_at_enter = bad_sum();
++		sess.tx_seq = 0;		// the session's datagrams number from zero (OR-E 3: per sender, and a session is one sender)
++		sess.tx_keyed = false;
++		audio_mux_host_rx(rx_source(sess.mode));	// the mode's source: decoded DMR, or the FM tap
++		sess.status_ms = now_ms;
++		send_status();			// STATE open, the accepted mode, CODEC, RXSRC, BADF 0
++		break;
++	}
++	case USRPS_ID_LEAVE:
++		end_session(true);		// idempotent: answered the same way with no session
++		break;
++	case USRPS_ID_STATUS:
++		// Open Radio: a host's STATUS is its heartbeat; no reply
++		sess.heartbeat = true;
++		sess.host_ms = now_ms;
++		break;
++	default:
++		// ERROR is the radio's to send, and so is a STATUS that answers; one from the host is noise with no reply (the no-session
++		// case answered it above with the codec's own refusal counters)
++		break;
++	}
++}
++
++static size_t side_feed(const uint8_t *buf, size_t len, uint32_t now_ms)
++{
++	usrps_frame_t f;
++	size_t taken = usrps_feed(&usrps, buf, len, now_ms, &f);
++
++	if (f.result == USRPS_RES_FRAME) {
++		session_frame(&f, now_ms);	// one frame per feed call: each reaches the session exactly once
++	}
++	return taken;
++}
++
++static bool side_in_frame(uint32_t now_ms)
++{
++	return usrps_in_frame(&usrps, now_ms);
++}
++
++static const hostlink_side_t side = {
++	.start = USRPS_START,
++	.feed = side_feed,
++	.in_frame = side_in_frame,
++};
++
++// Every pass of the host link task (hostlink.c). The port's owner changed, a preemption, a COS edge or a second
++// past: whatever moved gets a Status; a dropped port ends the session without one (nothing would carry it)
++void usrp_serial_poll(uint32_t now_ms, bool port_connected)
++{
++	if (!sess.open) {
++		sess.connected = port_connected;
++		return;
++	}
++	if (sess.connected && !port_connected) {
++		end_session(false);		// the cable is gone: no reply, just the radio back to itself
++		sess.connected = port_connected;
++		return;
++	}
++	sess.connected = port_connected;
++	if (hostlink_mode() != HOSTLINK_IDLE || hostlink_network_mode()) {
++		end_session(false);		// the port has an owner again: CPS, hotspot, TNC or PPP (OR-E 5)
++		return;
++	}
++	if (sess.heartbeat && now_ms - sess.host_ms >= HOST_IDLE_MS) {
++		end_session(false);		// Open Radio: a crashed host must not leave the radio streaming audio at it
++		return;
++	}
++	refresh_view(now_ms);
++	bool was_preempted = sess.preempted;
++
++	sess.preempted = local_tx();
++	if (sess.preempted && !was_preempted && sess.host_tx) {
++		// The local operator took the transmitter (radio_sm switched the source at once); the session's own
++		// audio stops replacing the microphone here — the same call radio_sm already made, idempotent
++		audio_mux_host_tx(false, false);
++		sess.host_tx = false;
++	}
++	// The radio's own answer to our keyup (todo 6, OR-E 6): TX inhibit and its kin refused it — never keyed —
++	// or the time-out timer ended the transmission it let run. The view names which (tx_deny, radio.h); the
++	// radio has already unkeyed itself, the session mirrors that and says why. The host's keyup level is kept:
++	// a held key re-asks nothing, or a refused channel would be hammered at 50 keyups a second
++	if (sess.host_tx && hostlink_view.state == RS_TX_DENIED) {
++		unkey_reason(hostlink_view.tx_deny == TXDENY_TIMEOUT ? USRPS_ERR_TOT : USRPS_ERR_TX_INHIBIT);
++	}
++	// The transmit-path watchdogs (OR-E 6). The 1 s stale-push check mirrors radio_sm's host_audio_watch — a
++	// build without the network USRP path has no radio-task watch, so the session owns this one too. A key
++	// whose push clock has no baseline yet (a direct audio-path key; a frame-keyed transmission seeds it at
++	// its first push) starts it here, at the first poll past the key
++	if (sess.host_tx && !sess.push_armed) {
++		sess.push_ms = now_ms;
++		sess.push_armed = true;
++	} else if (sess.host_tx && (now_ms - sess.push_ms) >= AUDIO_MUX_HOST_STALE_MS) {
++		unkey_watchdog();		// 1 s without a push: a stalled host does not hold the radio
++	}
++	// The per-transmission cap (usrp.h USRP_TX_MAX_MS, 180 s): a host that keeps sending keyed frames on a channel
++	// with no time-out timer of its own does not hold the transmitter for ever. Reported as tot, like the radio's own
++	if (sess.host_tx && sess.tx_start_pending) {
++		sess.tx_start_ms = now_ms;
++		sess.tx_start_pending = false;
++	}
++	if (sess.host_tx && (now_ms - sess.tx_start_ms) >= USRP_TX_MAX_MS) {
++		unkey_reason(USRPS_ERR_TOT);	// the host's key level is kept, as for the radio's own time-out: a host still
++						// sending keyed frames must not re-key at once and restart the cap
++	}
++	// The 300 ms keyup watchdog (usrp.h): the host must keep sending keyup frames. Not armed on a direct key —
++	// no keyed frame has been seen to arm it — so such a transmission rides the stale check above
++	if (sess.host_tx && sess.keyup_armed && (now_ms - sess.keyup_ms) >= USRP_KEYUP_TIMEOUT_MS) {
++		unkey_watchdog();		// 300 ms of keyup silence: the USRP rule (OR-E 6)
++	}
++	if ((sess.cos != (hostlink_view.state == RS_RX)) || (sess.state != (sess.host_tx ? USRPS_ST_HOST_TX : USRPS_ST_OPEN)) ||
++		    (sess.reason != live_reason()) || ((now_ms - sess.status_ms) >= 1000u)) {
++		sess.status_ms = now_ms;
++		send_status();			// the heartbeat, and every change of what Status reports
++	}
++	send_rx();				// the receive audio, after the view: its keyup always matches what Status just reported
++}
++
++bool usrp_serial_open(void)
++{
++	return sess.open;
++}
++
++// The one keying path (todo 6): the parse's keyup edges key and unkey through here, as usrp_net does. Refused
++// while the local operator holds the transmitter — Status says preempted until the key releases
++bool usrp_serial_host_ptt(bool on)
++{
++	bool changed = false;
++
++	// Decide on the radio as it is now, not on the last 20 ms poll: a local press that landed since must win. A
++	// keyup 0 (or a forced unkey) must not drop a transmission that is now the local operator's own
++	if (sess.open) {
++		radio_get_view(&hostlink_view);
++		if (local_tx()) {
++			sess.preempted = true;
++			if (sess.host_tx) {		// radio_sm already switched the source: the session's flag follows
++				audio_mux_host_tx(false, false);
++				sess.host_tx = false;
++				changed = true;
++			}
++		}
++	}
++	if (on) {
++		if (!sess.open || sess.preempted) {
++			if (sess.open) {
++				send_status();	// REASON preempted: the refusal the host sees
++			}
++			return false;
++		}
++		if (!sess.host_tx) {
++			sess.host_tx = true;
++			txq_clear();			// D8: nothing out while the host keys - the backlog would play after its transmission
++			sess.tx_keyed = false;	// and no squelch tail either: the host knows, it keyed
++			sess.keyup_armed = false;	// the keyed frame arms it when the parse keyed; a direct key (no
++							// frame yet) rides the stale check until one arrives
++			sess.push_armed = false;
++			sess.tx_start_pending = true;
++			audio_mux_host_tx(true, sess.mode == USRPS_MODE_DMR);
++			radio_req_ptt_host(true);
++			changed = true;
++		}
++	} else if (sess.host_tx) {
++		sess.host_tx = false;
++		audio_mux_host_tx(false, false);
++		radio_req_ptt_host(false);
++		changed = true;
++	}
++	if (changed) {
++		send_status();			// the state change the host waits for
++	}
++	return true;
++}
++
++// The radio's own users own the receive audio for now: a beep playing, or the APRS monitor listening on the
++// stream's input (OR-E 5: the send path forwards silence, not their audio)
++bool usrp_serial_rx_suspended(void)
++{
++#if CONFIG_BEEP
++	if (beep_busy()) {
++		return true;
++	}
++#endif
++#if CONFIG_APRS_RX
++	if (audio_mux_aprs_listening()) {
++		return true;
++	}
++#endif
++	return false;
++}
++
++void usrp_serial_tx_stats(usrps_tx_stats_t *out)
++{
++	out->frames = txq.frames;
++	out->tx_dropped = txq.tx_dropped;
++}
++
++void usrp_serial_start(void)
++{
++	usrps_init(&usrps);
++	memset(&sess, 0, sizeof sess);
++	memset(&txq, 0, sizeof txq);	// the transmit queue and its counters begin empty
++	sess.connected = true;	// the port exists: the first poll replaces this with what it reports
++	hostlink_set_side_protocol2(&side);
++}
++#endif	// CONFIG_USRP_SERIAL
+diff --git a/core/usbaudio/usrp_serial.h b/core/usbaudio/usrp_serial.h
+new file mode 100644
+index 0000000..8af4c5c
+--- /dev/null
++++ b/core/usbaudio/usrp_serial.h
+@@ -0,0 +1,200 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The serial audio codec: one USRP mu-law datagram or one session frame, in the 0xA6 framing carried on the host
++// port beside the debug link. The frozen wire contract is docs/design/OR-E-network-radio.md; the shared golden
++// vectors are test/vectors/serial-audio.json, consumed unchanged by the firmware host test and by the browser tests. Pure C: no RTOS, no board; the time comes in as
++// milliseconds (a free-running 32-bit counter; differences as uint32_t, so a wrap is fine), which is what lets the
++// host test run it on a fake clock.
++//
++//   A6 len_lo len_hi payload[len] crc_lo crc_hi
++//
++// The CRC is the debug link's CRC-16/CCITT-FALSE (dl_crc16, dl_frame.h): poly 0x1021, init 0xFFFF, no reflection,
++// no final XOR, check 0x29B1, over the two little-endian length bytes and the payload, sent little endian. One CRC
++// implementation serves both side protocols.
++//
++// Rules (OR-E 2-4): a length over 192 is refused at the length field — the 0xA6 and its two length bytes are
++// taken and the rest is left, since it may be another protocol's bytes. A bad CRC is consumed whole (the length
++// was needed to find the end) and counted. A frame incomplete 200 ms without a byte is dropped and counted. Every
++// byte between frames that is not 0xA6 is line noise, dropped one at a time (the page opens the port with 8 192
++// 0xFF bytes; 0xFF inside a frame is payload — the state machine is length-driven, never content-driven). A
++// partial frame is never partially applied: feed hands up whole frames only.
++//
++// The payload is one USRP datagram (type 6 only; the keyup-1 form carries all 160 mu-law bytes, the keyup-0 form
++// accepts the 32-byte header-only end-of-transmission marker) or one session frame (ENTER / LEAVE / STATUS /
++// ERROR, followed by TLVs; an unknown TLV is consumed and skipped, a TLV that overruns the payload rejects the
++// frame). What the frames mean is the session layer's business, above this codec.
++#ifndef OR_USRP_SERIAL_H
++#define OR_USRP_SERIAL_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "config.h"
++
++#define USRPS_START			0xA6u	// not 0xC0 (KISS), 0xE0 (MMDVM), 0x7E (PPP), 0xA5 (debug link) nor ASCII
++#define USRPS_MAX_PAYLOAD		192u	// one USRP mu-law datagram (usrp.h USRP_ULAW_LEN)
++#define USRPS_MAX_FRAME		197u	// start byte + length + payload + CRC
++#define USRPS_FRAME_TIMEOUT_MS	200u	// a frame left incomplete this long is dropped (the debug link's rule)
++
++// The memory gate's sizes (docs/design/OR-E-memory-gate.md): the arena holds one frame at a time (192, the largest payload), and the transmit queue carries this many 20 ms frames. Named so a revision is one line
++#define USRPS_ARENA_BYTES		192u
++#define USRPS_TX_FRAMES		4u
++
++// The session frames' ids (OR-E 4): 0x55, the "USRP" magic's first byte, can never be one
++enum {
++	USRPS_ID_ENTER = 1,
++	USRPS_ID_LEAVE = 2,
++	USRPS_ID_STATUS = 3,
++	USRPS_ID_ERROR = 4,
++};
++
++// The session TLVs, in ascending id order on the wire (OR-E 4)
++enum {
++	USRPS_TLV_MODE = 1,		// u8: 0 DMR, 1 FM
++	USRPS_TLV_STATE,		// u8: 0 open, 1 host_tx, 2 closed
++	USRPS_TLV_COS,			// u8: 0/1, the receiver active bit
++	USRPS_TLV_REASON,		// u8: an error code below, 0 = none
++	USRPS_TLV_CODEC,		// u8: 0 = mu-law 8 kHz, the only codec in v1
++	USRPS_TLV_RXSRC,		// u8: 0 none, 1 DMR decoded, 2 FM tap
++	USRPS_TLV_BADF,			// u32 LE: bad frames dropped since Enter
++};
++
++// Enter's mode and Status's state (OR-E 4)
++enum {
++	USRPS_MODE_DMR = 0,
++	USRPS_MODE_FM = 1,
++};
++enum {
++	USRPS_ST_OPEN = 0,
++	USRPS_ST_HOST_TX = 1,
++	USRPS_ST_CLOSED = 2,
++};
++
++// The stable error codes (OR-E 4, frozen in the vectors' session.errorCodes)
++enum {
++	USRPS_ERR_BUSY_PORT = 1,
++	USRPS_ERR_NO_AUDIO = 2,
++	USRPS_ERR_UNSUPPORTED_MODE = 3,
++	USRPS_ERR_FM_UNAVAILABLE = 4,
++	USRPS_ERR_PREEMPTED = 5,
++	USRPS_ERR_WATCHDOG = 6,
++	USRPS_ERR_TX_INHIBIT = 7,
++	USRPS_ERR_TOT = 8,
++	USRPS_ERR_BAD_FRAME = 9,
++	USRPS_ERR_REBOOTED = 10,
++};
++
++// What a feed call completed: a whole frame taken, a refusal counted, or nothing (noise, a partial frame)
++typedef enum {
++	USRPS_RES_NONE = 0,
++	USRPS_RES_FRAME,
++	USRPS_RES_BAD_CRC,
++	USRPS_RES_TOO_LONG,
++	USRPS_RES_BAD_MAGIC,		// an audio payload that is shorter than a header or does not spell "USRP"
++	USRPS_RES_BAD_TYPE,		// a type other than 6 (mu-law voice): PCM and the rest are refused on serial
++	USRPS_RES_BAD_LENGTH,		// keyed without all 160 bytes, or a keyup-0 form that is neither 32 nor 192
++	USRPS_RES_BAD_FRAME,		// an unassigned session id, or a TLV that overruns the payload
++} usrps_result_t;
++
++// The kinds of frame the payload can carry
++enum {
++	USRPS_AUDIO = 1,		// one USRP datagram: type 6, the fields below read out of its header
++	USRPS_SESSION = 2,		// a session frame: the id below and raw, validated TLVs in the payload
++};
++
++// What feed hands up: a whole frame only, never a partial one. The payload points into the parser's arena — one
++// frame at a time (USRPS_ARENA_BYTES) — so it stays valid until the next feed call starts another frame
++typedef struct {
++	usrps_result_t result;		// what the last feed call completed
++	uint8_t kind;			// USRPS_AUDIO or USRPS_SESSION, with result USRPS_RES_FRAME
++	uint8_t sid;			// USRPS_AUDIO: 0. USRPS_SESSION: the frame id, one of USRPS_ID_*
++	// The datagram's 32-byte header, big endian, as usrp.h lays it out (USRPS_AUDIO only)
++	uint32_t seq, memory, talkgroup, type, mpxid;
++	bool keyup;			// the PTT / COS bit, both ways
++	size_t samples;			// 160 with the mu-law body, 0 for the header-only keyup-0 form
++	uint16_t plen;			// the payload's length: 32 or 192 audio, 1..255 session
++	const uint8_t *payload;		// the raw payload: the datagram, or the session frame's id + TLVs
++} usrps_frame_t;
++
++// Every refusal class is counted; the counters are the session layer's BADF report and the host test's asserts
++typedef struct {
++	uint32_t frames;		// whole frames taken (delivered)
++	uint32_t bad_crc, too_long, bad_magic, bad_type, bad_length, bad_frame;
++	uint32_t noise;			// bytes dropped between frames
++	uint32_t timeouts;		// partial frames dropped by the 200 ms rule
++} usrps_stats_t;
++
++typedef struct {
++	uint8_t state;			// S_* below
++	uint16_t len, got;
++	uint16_t crc;			// over the two length bytes and the payload
++	uint32_t last_ms;
++	usrps_frame_t frame;		// the last completed frame (see usrps_feed)
++	usrps_stats_t stats;
++	uint8_t arena[USRPS_ARENA_BYTES];	// the payload being accumulated; the taken frame points here
++} usrps_parser_t;
++
++// cfg: a fresh parser. Counters start at zero
++void usrps_init(usrps_parser_t *p);
++
++// In the middle of a frame (the next bytes belong to it): a frame idle past USRPS_FRAME_TIMEOUT_MS is dropped
++// here and counted, like the debug link's parser
++bool usrps_in_frame(usrps_parser_t *p, uint32_t now_ms);
++
++// Feed bytes. Takes what it recognizes: noise between frames is dropped one byte at a time, a frame's bytes are
++// consumed to its end, and at most one whole frame is handed up per call — a refusal is consumed whole and
++// counted, never partially applied. Returns the bytes taken; *out (may be NULL) says what the call completed
++// (USRPS_RES_NONE when nothing did) and, with USRPS_RES_FRAME, the frame, whose payload stays valid until the
++// next call. A byte after a completed frame is not taken: the caller looks at what follows, as with the debug
++// link's parser, so the host link's other protocols keep their bytes
++size_t usrps_feed(usrps_parser_t *p, const uint8_t *buf, size_t len, uint32_t now_ms, usrps_frame_t *out);
++
++// Frame a payload for the wire: start byte, the length little endian, the payload, the CRC over the length bytes
++// and the payload, little endian. Returns the frame length (0 when cap is too small for the 5 + len bytes)
++size_t usrps_frame(uint8_t *out, size_t cap, const uint8_t *payload, uint16_t len);
++
++#if CONFIG_USRP_SERIAL
++#include "hostlink/hostlink.h"	// hostlink_mode_t (usrps_enter_t below), the side protocol's registration
++
++// Start the serial audio side protocol: the codec on the host port, registered beside the debug link as the host
++// link's second side protocol (hostlink.h), and its session layer (OR-E 4-5): Enter/Leave arbitration, the Status
++// heartbeat and the stable error codes
++void usrp_serial_start(void);
++// Every pass of the host link task, after its other services (hostlink.c): the Status heartbeat, preemption and
++// port-ownership changes, a port whose connected() dropped end the session, the receive audio leaves as one type-6
++// µ-law datagram per 20 ms block (OR-E 3/5), and the transmit-path watchdogs unkey a host that stopped feeding its
++// transmission — 300 ms without a keyup frame, 1 s without a push (OR-E 6). connected: the port's connected() now
++void usrp_serial_poll(uint32_t now_ms, bool port_connected);
++// A session is open (a Status heartbeat will be flowing)
++bool usrp_serial_open(void);
++// The audio path's keyup edges (todo 6's parse hands them here): key the radio for the host, or unkey it. Refused
++// (false) when the local operator has the transmitter — Status says preempted until the local key releases; the
++// radio's own checks (TX inhibit, TOT) are the audio path's to report, as usrp_net's are
++bool usrp_serial_host_ptt(bool on);
++// True while the radio's own users own the receive audio (a beep playing, the APRS monitor listening): the send
++// path (todo 5) forwards silence, not their audio (OR-E 5: "silence, not an error")
++bool usrp_serial_rx_suspended(void);
++// The transmit path's counters (OR-E 5): the receive audio to the host, one type-6 µ-law datagram per 20 ms block
++// out of the mux's ring, keyup = the receiver active, the sequence numbers per session, and the bounded queue
++// (USRPS_TX_FRAMES, the memory gate's cut) that keeps a slow port from stalling the audio - drop-oldest, counted
++// (OR-E 3: never type 0 on serial; D8: nothing while the host transmits)
++typedef struct {
++	uint32_t frames;		// datagrams queued for the host: each took one of the session's sequence numbers
++	uint32_t tx_dropped;		// drop-oldest: the oldest queued frame lost to make room (the port fell behind)
++} usrps_tx_stats_t;
++void usrp_serial_tx_stats(usrps_tx_stats_t *out);
++// The Enter arbitration, a pure decision on the given state (OR-E 4-5) — exposed for the host test. mode_req: the
++// MODE TLV's value, -1 when Enter carries none. Returns 0 (accept) or a USRPS_ERR_* refusal code
++typedef struct {
++	hostlink_mode_t mode;		// the host link's owner of the port
++	bool network_mode;		// PPP / the USB network personality has it
++	bool local_tx;			// the radio transmits locally (view state RS_TX, not a host transmission)
++	bool audio;			// the board has a PCM stream (board.audio)
++	bool fm_tap;			// the FM receive tap exists (board.audio_tap AUDIO_TAP_FM_RX)
++	int mode_req;			// Enter's MODE TLV, -1 = none
++} usrps_enter_t;
++uint8_t usrps_enter_refusal(const usrps_enter_t *e);
++#endif
++
++#endif
+diff --git a/platform/hrc7000/fm_rx_audio.c b/platform/hrc7000/fm_rx_audio.c
+index 7b1409f..70d8a3e 100644
+--- a/platform/hrc7000/fm_rx_audio.c
++++ b/platform/hrc7000/fm_rx_audio.c
+@@ -19,13 +19,25 @@
+ static hrc7000_t *modem;
+ static int16_t *ring;
+ static volatile uint16_t head, tail;	// free running, in samples: the interrupt moves head, the task tail
++static volatile uint16_t tap_tail;	// Open Radio: the host voice tap's own read position in the same ring
++static volatile uint8_t readers;	// who is on: the interrupt drops for the slowest active reader
++#define READER_APRS	1u
++#define READER_TAP	2u
+ static volatile uint32_t halves, dropped;
+ static uint32_t acknowledged_drops;
+ 
+ static HRC_RAMFUNC void half_ready(void)
+ {
+-	if ((uint16_t)(head - tail) > RING - HRC7000_FM_RX_SAMPLES) {
+-		dropped++;	// the radio task hasn't read: keep what is there, lose this half
++	// Open Radio: the slowest active reader must not be overwritten; one that is off never counts
++	uint16_t behind = 0;
++	if ((readers & READER_APRS) != 0) {
++		behind = (uint16_t)(head - tail);
++	}
++	if ((readers & READER_TAP) != 0 && (uint16_t)(head - tap_tail) > behind) {
++		behind = (uint16_t)(head - tap_tail);
++	}
++	if (behind > RING - HRC7000_FM_RX_SAMPLES) {
++		dropped++;	// the slowest reader hasn't read: keep what is there, lose this half
+ 		return;
+ 	}
+ 	if (hrc7000_fm_rx_audio(modem, &ring[head & (RING - 1u)]) != 0) {
+@@ -41,54 +53,76 @@ void hrc_fm_rx_attach(hrc7000_t *m)
+ 	modem = m;
+ }
+ 
+-bool hrc_fm_rx_start(void)
++// Both readers share the ring: the first takes it from the heap and arms the interrupt, the last gives it back
++static bool ring_start(uint8_t who, volatile uint16_t *rd)
+ {
+-	if (modem == NULL || ring != NULL) {
++	if (modem == NULL) {
+ 		return false;
+ 	}
+-	ring = pvPortMalloc(RING * sizeof(int16_t));
+ 	if (ring == NULL) {
+-		return false;
+-	}
+-	head = tail = 0;
+-	acknowledged_drops = dropped;
+-	if (!hrc_dmr_fm_rx_hook(half_ready)) {
+-		vPortFree(ring);
+-		ring = NULL;
+-		return false;
++		ring = pvPortMalloc(RING * sizeof(int16_t));
++		if (ring == NULL) {
++			return false;
++		}
++		head = 0;
++		tail = tap_tail = 0;
++		acknowledged_drops = dropped;
++		if (!hrc_dmr_fm_rx_hook(half_ready)) {
++			vPortFree(ring);
++			ring = NULL;
++			return false;
++		}
++		hrc7000_fm_rx_audio_irq(modem, true);
+ 	}
+-	hrc7000_fm_rx_audio_irq(modem, true);
++	*rd = head;	// nothing stale: this reader starts at the copy's front
++	readers |= who;
+ 	return true;
+ }
+ 
+-void hrc_fm_rx_stop(void)
++static void ring_stop(uint8_t who)
+ {
+ 	if (ring == NULL) {
+ 		return;
+ 	}
++	readers &= (uint8_t)~who;
++	if (readers != 0) {
++		return;		// the other reader keeps the copy running
++	}
+ 	hrc7000_fm_rx_audio_irq(modem, false);
+ 	hrc_dmr_fm_rx_hook(NULL);	// after this the interrupt no longer touches the ring
+ 	vPortFree(ring);
+ 	ring = NULL;
+ }
+ 
+-uint16_t hrc_fm_rx_read(int16_t *buf, uint16_t max)
++static uint16_t ring_read(volatile uint16_t *rd, int16_t *buf, uint16_t max)
+ {
+-	if (ring == NULL) {
+-		return 0;
+-	}
+-	uint16_t t = tail, n = (uint16_t)(head - t);
++	uint16_t r = *rd, n = (uint16_t)(head - r);
+ 	if (n > max) {
+ 		n = max;
+ 	}
+ 	for (uint16_t i = 0; i < n; i++) {
+-		buf[i] = ring[(uint16_t)(t + i) & (RING - 1u)];
++		buf[i] = ring[(uint16_t)(r + i) & (RING - 1u)];
+ 	}
+ 	hrc_barrier();
+-	tail = (uint16_t)(t + n);
++	*rd = (uint16_t)(r + n);
+ 	return n;
+ }
+ 
++bool hrc_fm_rx_start(void) { return ring_start(READER_APRS, &tail); }
++void hrc_fm_rx_stop(void) { ring_stop(READER_APRS); }
++bool hrc_fm_rx_tap_start(void) { return ring_start(READER_TAP, &tap_tail); }
++void hrc_fm_rx_tap_stop(void) { ring_stop(READER_TAP); }
++
++uint16_t hrc_fm_rx_read(int16_t *buf, uint16_t max)
++{
++	return (ring == NULL || (readers & READER_APRS) == 0) ? 0 : ring_read(&tail, buf, max);
++}
++
++uint16_t hrc_fm_rx_tap_read(int16_t *buf, uint16_t max)
++{
++	return (ring == NULL || (readers & READER_TAP) == 0) ? 0 : ring_read(&tap_tail, buf, max);
++}
++
+ bool hrc_fm_rx_discontinuity(void)
+ {
+ 	uint32_t s = hrc_irq_save();
+diff --git a/platform/hrc7000/fm_rx_audio.h b/platform/hrc7000/fm_rx_audio.h
+index 4dd978e..55152dc 100644
+--- a/platform/hrc7000/fm_rx_audio.h
++++ b/platform/hrc7000/fm_rx_audio.h
+@@ -2,7 +2,9 @@
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // HR_C7000 FM receive audio for the APRS demodulator (fm_rx_audio.c): the modem's own copy of its demodulated FM
+-// audio, 8 kHz, into a ring the radio task drains (hal_afsk.h receive side, modem-hrc7000.md 8.5)
++// audio, 8 kHz, into a ring the radio task drains (hal_afsk.h receive side, modem-hrc7000.md 8.5). Open Radio: the
++// host voice session's FM receive tap (boards/dm32/audio_dm32.c) is a second reader of the same ring — the copy is
++// fanned out at the ring, never duplicated
+ #ifndef HRC_FM_RX_AUDIO_H
+ #define HRC_FM_RX_AUDIO_H
+ 
+@@ -20,12 +22,20 @@ bool hrc_fm_rx_start(void);
+ void hrc_fm_rx_stop(void);
+ // Up to max samples since the last call (hal_afsk_t rx_read)
+ uint16_t hrc_fm_rx_read(int16_t *buf, uint16_t max);
++// Open Radio: the host session's FM receive tap (audio_dm32.c): the same ring, a second reader with its own read
++// position. Its reader must be drained whether it forwards or not, or the interrupt's drop check stalls APRS
++bool hrc_fm_rx_tap_start(void);
++void hrc_fm_rx_tap_stop(void);
++uint16_t hrc_fm_rx_tap_read(int16_t *buf, uint16_t max);
+ // Report and acknowledge PCM loss, flushing the queue before a timing decoder resumes.
+ bool hrc_fm_rx_discontinuity(void);
+ // Halves taken and halves dropped because the ring was full
+ void hrc_fm_rx_stats(uint32_t *halves, uint32_t *dropped);
+ #else
+ static inline void hrc_fm_rx_attach(hrc7000_t *modem) { (void)modem; }
++static inline bool hrc_fm_rx_tap_start(void) { return false; }
++static inline void hrc_fm_rx_tap_stop(void) {}
++static inline uint16_t hrc_fm_rx_tap_read(int16_t *buf, uint16_t max) { (void)buf; (void)max; return 0; }
+ #endif
+ 
+ #endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 2eb3ce3..149e3d8 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -2180,3 +2180,4 @@ run: run-hrc-fm-rx
+ run-hrc-fm-rx: hrc7000FmRxTest
+ 	./hrc7000FmRxTest
+ .PHONY: run-hrc-fm-rx
++-include usrp_serial.mk
+diff --git a/tests/host/usrpSerialTest.c b/tests/host/usrpSerialTest.c
+new file mode 100644
+index 0000000..9b96ff1
+--- /dev/null
++++ b/tests/host/usrpSerialTest.c
+@@ -0,0 +1,1929 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The serial audio codec's host test, against the shared golden vectors (usrpSerialVectors.h, generated from
++// test/vectors/serial-audio.json): every accept decodes exactly as the vectors say and re-frames byte-identical,
++// split at every byte boundary and in random chunks; every reject is consumed with no state change and the next
++// valid frame still parses. The debug link's own frame parser runs beside the codec for the one-owner demux rule
++// (a debug frame's payload may carry 0xA6; a session frame's may carry 0xA5 0x5A). Fake clock, fixed seed: no real
++// time, no chance.
++#include <stdio.h>
++#include <string.h>
++
++#include "debuglink/dl_frame.h"
++#include "hostlink/hostlink.h"
++#include "usbaudio/usrp.h"
++#include "usbaudio/usrp_serial.h"
++#include "usrpSerialVectors.h"
++
++static int failures;
++static int checks;
++
++#define CHECK(cond) do { checks++; if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
++
++static void run_case(const char *name, void (*fn)(void))
++{
++	int before = failures;
++
++	fn();
++	printf("%s %s\n", failures == before ? "PASS" : "FAIL", name);
++}
++
++static usrps_parser_t p;
++static usrps_frame_t f;
++
++static void fresh(void)
++{
++	usrps_init(&p);
++	memset(&f, 0, sizeof f);
++}
++
++static usrps_result_t reject_result(const usrps_vec_t *v)
++{
++	if (strcmp(v->reject, "bad_crc") == 0) {
++		return USRPS_RES_BAD_CRC;
++	}
++	if (strcmp(v->reject, "too_long") == 0) {
++		return USRPS_RES_TOO_LONG;
++	}
++	if (strcmp(v->reject, "bad_length") == 0) {
++		return USRPS_RES_BAD_LENGTH;
++	}
++	if (strcmp(v->reject, "bad_type") == 0) {
++		return USRPS_RES_BAD_TYPE;
++	}
++	if (strcmp(v->reject, "bad_magic") == 0) {
++		return USRPS_RES_BAD_MAGIC;
++	}
++	if (strcmp(v->reject, "bad_frame") == 0) {
++		return USRPS_RES_BAD_FRAME;
++	}
++	if (strcmp(v->reject, "truncated") == 0) {
++		return USRPS_RES_NONE;		// incomplete: nothing applied, the frame is still open
++	}
++	CHECK(!"unknown reject name");
++	return USRPS_RES_NONE;
++}
++
++// The counter a reject class lands in, and the per-frame totals an accept must show
++static uint32_t *reject_counter(usrps_parser_t *pp, usrps_result_t r)
++{
++	switch (r) {
++	case USRPS_RES_BAD_CRC: return &pp->stats.bad_crc;
++	case USRPS_RES_TOO_LONG: return &pp->stats.too_long;
++	case USRPS_RES_BAD_LENGTH: return &pp->stats.bad_length;
++	case USRPS_RES_BAD_TYPE: return &pp->stats.bad_type;
++	case USRPS_RES_BAD_MAGIC: return &pp->stats.bad_magic;
++	case USRPS_RES_BAD_FRAME: return &pp->stats.bad_frame;
++	default: return NULL;
++	}
++}
++
++// An accept vector's frame, decoded: every field the JSON's expect names, and the payload re-framed byte-identical
++static void check_accept(const usrps_vec_t *v)
++{
++	CHECK(f.result == USRPS_RES_FRAME);
++	CHECK(p.stats.frames == 1);
++	if (f.result != USRPS_RES_FRAME) {
++		return;		// no frame came: nothing more can be asserted of it
++	}
++	size_t frame_len = (size_t)f.plen + 5;
++
++	CHECK(frame_len <= v->hex_len);
++	CHECK(p.stats.noise == v->hex_len - frame_len);
++	CHECK((p.stats.bad_crc | p.stats.too_long | p.stats.bad_length | p.stats.bad_type | p.stats.bad_magic |
++	       p.stats.bad_frame | p.stats.timeouts) == 0);
++	// The frame is the vector's tail (what precedes it is line noise): the raw payload, then the same
++	// bytes back on the wire
++	const uint8_t *wire = v->hex + (v->hex_len - frame_len);
++
++	CHECK(memcmp(f.payload, wire + 3, f.plen) == 0);
++	uint8_t back[USRPS_MAX_FRAME];
++
++	CHECK(usrps_frame(back, sizeof back, f.payload, f.plen) == frame_len);
++	CHECK(memcmp(back, wire, frame_len) == 0);
++
++	if (v->kind == NULL || strcmp(v->kind, "audio") == 0) {
++		CHECK(f.kind == USRPS_AUDIO);
++		CHECK(f.seq == v->seq && f.memory == v->memory && f.talkgroup == v->talkgroup);
++		CHECK(f.type == v->type && f.mpxid == v->mpxid && f.keyup == v->keyup);
++		CHECK(f.samples == v->samples);
++		if (v->samples > 0) {
++			CHECK(memcmp(f.payload + USRP_HEADER_LEN, v->ulaw, v->ulaw_len) == 0);
++			for (size_t i = 0; i < v->pcm16_len; i++) {
++				CHECK(usrp_ulaw_decode(v->ulaw[i]) == v->pcm16[i]);	// the codec's mu-law table
++			}
++		}
++	} else {
++		CHECK(f.kind == USRPS_SESSION);
++		CHECK(f.sid == v->sid);
++		size_t off = 1, t = 0;
++
++		while (off < f.plen) {		// the TLVs, walked against the expect table
++			CHECK(t < v->tlv_count);
++			if (t >= v->tlv_count) {
++				break;
++			}
++			CHECK(f.payload[off] == v->tlvs[t].id);
++			CHECK(f.payload[off + 1] == v->tlvs[t].len);
++			CHECK(memcmp(f.payload + off + 2, v->tlvs[t].val, v->tlvs[t].len) == 0);
++			off += 2u + v->tlvs[t].len;
++			t++;
++		}
++		CHECK(t == v->tlv_count);
++	}
++}
++
++static const usrps_vec_t *find_vector(const char *name)
++{
++	for (size_t i = 0; i < USRPS_VECTORS; i++) {
++		if (strcmp(usrps_vectors[i].name, name) == 0) {
++			return &usrps_vectors[i];
++		}
++	}
++	CHECK(!"vector not found");
++	return &usrps_vectors[0];
++}
++
++// --- the cases ---
++
++static void case_crc_check_value(void)
++{
++	CHECK(dl_crc16(DL_CRC_INIT, (const uint8_t *)USRPS_CRC_CHECK_ASCII, 9) == USRPS_CRC_CHECK_VALUE);
++}
++
++static void case_ulaw_spot_table(void)
++{
++	for (size_t i = 0; i < USRPS_ULAW_SPOTS; i++) {
++		CHECK(usrp_ulaw_decode(usrps_ulaw_spots[i].ulaw) == usrps_ulaw_spots[i].pcm16);
++	}
++}
++
++static void case_vector_roundtrip(void)
++{
++	for (size_t i = 0; i < USRPS_VECTORS; i++) {
++		const usrps_vec_t *v = &usrps_vectors[i];
++
++		if (v->reject != NULL) {
++			continue;
++		}
++		fresh();
++		size_t taken = usrps_feed(&p, v->hex, v->hex_len, 1000, &f);
++
++		CHECK(taken == v->hex_len);
++		check_accept(v);
++	}
++}
++
++static void case_vector_split_reads(void)
++{
++	for (size_t i = 0; i < USRPS_VECTORS; i++) {
++		const usrps_vec_t *v = &usrps_vectors[i];
++
++		if (v->reject != NULL && strcmp(v->reject, "truncated") == 0) {
++			continue;		// its own case: the frame must stay open
++		}
++		// Every single split point, then fixed chunk sizes: a frame arrives any way the UART likes
++		for (size_t k = 0; k <= v->hex_len; k++) {
++			uint32_t now = 1000;
++			size_t off = 0, total = 0;
++			bool frame = false, refused = false;
++			int calls = 0;
++
++			fresh();
++			// The first chunk is k bytes, then the rest; whatever a refusal leaves over is fed too, so
++			// the whole vector is always consumed
++			while (off < v->hex_len && calls < 4) {
++				size_t len = (calls == 0) ? k : v->hex_len - off;
++
++				if (len == 0) {
++					calls++;
++					continue;
++				}
++				size_t taken = usrps_feed(&p, v->hex + off, len, now++, &f);
++
++				CHECK(taken <= len);
++				total += taken;
++				off += taken;
++				if (f.result == USRPS_RES_FRAME) {
++					frame = true;
++				}
++				if (reject_counter(&p, f.result) != NULL) {
++					refused = true;
++					CHECK(f.result == reject_result(v));
++				}
++				calls++;
++			}
++			CHECK(off == v->hex_len);
++			CHECK(total == v->hex_len);
++			CHECK(calls < 4);
++			CHECK(frame == (v->reject == NULL));
++			CHECK(refused == (v->reject != NULL));
++			if (frame) {
++				check_accept(v);	// a split copy decoded exactly as a whole read does
++			}
++		}
++		for (size_t chunk = 1; chunk <= 8; chunk++) {
++			uint32_t now = 1000;
++			size_t total = 0;
++			bool frame = false, refused = false;
++
++			fresh();
++			for (size_t off = 0; off < v->hex_len; ) {
++				size_t len = chunk < v->hex_len - off ? chunk : v->hex_len - off;
++				size_t taken = usrps_feed(&p, v->hex + off, len, now++, &f);
++
++				CHECK(taken <= len);
++				CHECK(taken > 0);
++				total += taken;
++				off += taken;
++				if (f.result == USRPS_RES_FRAME) {
++					frame = true;
++					check_accept(v);	// the split copy decoded exactly as a whole read does
++				}
++				if (reject_counter(&p, f.result) != NULL) {
++					refused = true;
++					CHECK(f.result == reject_result(v));
++				}
++			}
++			CHECK(total == v->hex_len);
++			CHECK(frame == (v->reject == NULL));
++			CHECK(refused == (v->reject != NULL));
++		}
++	}
++}
++
++static void case_vector_rejects(void)
++{
++	const usrps_vec_t *enter = find_vector("enter-dmr");
++
++	for (size_t i = 0; i < USRPS_VECTORS; i++) {
++		const usrps_vec_t *v = &usrps_vectors[i];
++
++		if (v->reject == NULL || strcmp(v->reject, "truncated") == 0) {
++			continue;
++		}
++		fresh();
++		size_t taken = usrps_feed(&p, v->hex, v->hex_len, 1000, &f);
++
++		CHECK(f.result == reject_result(v));
++		CHECK(p.stats.frames == 0);
++		if (f.result != reject_result(v)) {
++			continue;	// reported: the rest is about the right refusal class
++		}
++		CHECK(*reject_counter(&p, f.result) == 1);
++		if (v->taken >= 0) {
++			CHECK(taken == (size_t)v->taken);	// the oversize length: resynchronize at once, rest untouched
++			CHECK(taken < v->hex_len);
++			size_t rest = usrps_feed(&p, v->hex + taken, v->hex_len - taken, 1001, &f);
++
++			CHECK(rest == v->hex_len - taken);	// dropped as line noise, no frame from it
++			CHECK(p.stats.frames == 0);
++			CHECK(f.result == USRPS_RES_NONE);
++		} else {
++			CHECK(taken == v->hex_len);		// every other refusal is consumed whole
++		}
++		// Nothing was applied: the next valid frame still parses
++		fresh();
++		CHECK(usrps_feed(&p, enter->hex, enter->hex_len, 1002, &f) == enter->hex_len);
++		CHECK(f.result == USRPS_RES_FRAME && f.kind == USRPS_SESSION && f.sid == USRPS_ID_ENTER);
++	}
++}
++
++// A 0xA6 frame whose length is zero carries no payload at all: refused as a bad session frame, the whole five
++// bytes consumed, and no state left behind (the Go side once split such a frame; the codec never hands it up)
++static void case_zero_length_payload(void)
++{
++	uint8_t line[USRPS_MAX_FRAME];
++	size_t n = usrps_frame(line, sizeof line, line, 0);	// no payload: just the two zero length bytes + CRC
++
++	CHECK(n == 5);
++	fresh();
++	CHECK(usrps_feed(&p, line, n, 1000, &f) == n);	// consumed whole, never split
++	CHECK(f.result == USRPS_RES_BAD_FRAME);			// a session frame with no id
++	CHECK(p.stats.frames == 0);
++	CHECK(p.stats.bad_frame == 1);
++
++	// Nothing was applied: a valid Enter right after still parses
++	const usrps_vec_t *enter = find_vector("enter-dmr");
++
++	CHECK(usrps_feed(&p, enter->hex, enter->hex_len, 1001, &f) == enter->hex_len);
++	CHECK(f.result == USRPS_RES_FRAME && f.kind == USRPS_SESSION && f.sid == USRPS_ID_ENTER);
++}
++
++static void case_truncated_frame(void)
++{
++	const usrps_vec_t *v = find_vector("reject-truncated-audio");
++
++	fresh();
++	CHECK(usrps_feed(&p, v->hex, v->hex_len, 1000, &f) == v->hex_len);
++	CHECK(f.result == USRPS_RES_NONE);
++	CHECK(p.stats.frames == 0);			// nothing applied, the frame is still open
++	CHECK(usrps_in_frame(&p, 1000 + USRPS_FRAME_TIMEOUT_MS));
++	CHECK(!usrps_in_frame(&p, 1000 + USRPS_FRAME_TIMEOUT_MS + 1));
++	CHECK(p.stats.timeouts == 1);			// dropped and counted once quiet too long
++
++	const usrps_vec_t *full = find_vector("radio-rx-ulaw-max-frame");
++
++	fresh();
++	CHECK(usrps_feed(&p, full->hex, 40, 1000, &f) == 40);
++	CHECK(f.result == USRPS_RES_NONE && !p.stats.frames);
++	CHECK(usrps_feed(&p, full->hex + 40, full->hex_len - 40, 1100, &f) == full->hex_len - 40);
++	check_accept(full);				// the rest completes it within the timeout
++}
++
++static void case_noise_burst(void)
++{
++	const usrps_vec_t *v = find_vector("enter-dmr");
++
++	fresh();
++	uint8_t burst[8192 + 64];
++
++	memset(burst, 0xFF, 8192);
++	memcpy(burst + 8192, v->hex, v->hex_len);
++	CHECK(usrps_feed(&p, burst, 8192 + v->hex_len, 1000, &f) == 8192 + v->hex_len);
++	CHECK(f.result == USRPS_RES_FRAME && f.kind == USRPS_SESSION && f.sid == USRPS_ID_ENTER);
++	CHECK(p.stats.noise == 8192);			// the page's whole port-open send check, tolerated
++
++	// As the page sends it: 256-byte chunks, and a frame between two noise runs
++	fresh();
++	uint32_t now = 2000;
++
++	for (size_t off = 0; off < 8192; off += 256) {
++		CHECK(usrps_feed(&p, burst + off, 256, now++, &f) == 256);
++		CHECK(f.result == USRPS_RES_NONE);
++	}
++	CHECK(usrps_feed(&p, v->hex, v->hex_len, now++, &f) == v->hex_len);
++	CHECK(f.result == USRPS_RES_FRAME && p.stats.noise == 8192);
++}
++
++static uint32_t rng_state = 0x1234ABCDu;
++
++static uint32_t rng(void)
++{
++	uint32_t x = rng_state;
++
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	rng_state = x;
++	return x;
++}
++
++static void put32be(uint8_t *dst, uint32_t v)
++{
++	dst[0] = (uint8_t)(v >> 24);
++	dst[1] = (uint8_t)(v >> 16);
++	dst[2] = (uint8_t)(v >> 8);
++	dst[3] = (uint8_t)v;
++}
++
++// A random valid payload: a type-6 datagram (its mu-law bytes any value, framing bytes included) or a session frame
++// of random TLVs. Returns the payload length and fills what the decode must show
++static size_t build_random(uint8_t *payload, uint32_t *seq, bool *keyup, uint8_t *sid)
++{
++	if (rng() & 1u) {
++		memset(payload, 0, USRP_HEADER_LEN);
++		memcpy(payload, "USRP", 4);
++		*seq = rng();
++		*keyup = (rng() & 1u) != 0;
++		put32be(payload + 4, *seq);
++		put32be(payload + 12, *keyup ? 1u : 0u);
++		put32be(payload + 20, USRP_TYPE_VOICE_ULAW);
++		size_t len = USRP_HEADER_LEN;
++
++		if (*keyup || (rng() & 1u)) {
++			for (int i = 0; i < USRP_FRAME_SAMPLES; i++) {
++				payload[len++] = (uint8_t)rng();
++			}
++		}
++		return len;
++	}
++	*sid = (uint8_t)(1u + rng() % 4u);
++	payload[0] = *sid;
++	size_t off = 1;
++
++	for (unsigned t = 0, count = rng() % 4u; t < count; t++) {
++		uint8_t id = (uint8_t)(1u + rng() % 7u);
++		uint8_t len = (uint8_t)(rng() % 5u);
++
++		payload[off++] = id;
++		payload[off++] = len;
++		for (uint8_t k = 0; k < len; k++) {
++			payload[off++] = (uint8_t)rng();
++		}
++	}
++	return off;
++}
++
++static void case_random_roundtrip(void)
++{
++	uint8_t payload[USRPS_MAX_PAYLOAD];
++	uint8_t wire[USRPS_MAX_FRAME];
++
++	for (unsigned n = 0; n < 1000; n++) {
++		uint32_t seq = 0;
++		bool keyup = false;
++		uint8_t sid = 0;
++
++		fresh();
++		size_t plen = build_random(payload, &seq, &keyup, &sid);
++		size_t wlen = usrps_frame(wire, sizeof wire, payload, (uint16_t)plen);
++
++		CHECK(wlen == plen + 5);
++		uint32_t now = 1000 + n;
++		size_t off = 0;
++
++		while (off < wlen) {
++			size_t chunk = 1u + rng() % 8u;
++
++			if (chunk > wlen - off) {
++				chunk = wlen - off;
++			}
++			size_t taken = usrps_feed(&p, wire + off, chunk, now++, &f);
++
++			CHECK(taken == chunk);		// a chunk is consumed to its end or a frame's end, never stuck
++			off += taken;
++		}
++		CHECK(f.result == USRPS_RES_FRAME);
++		CHECK(p.stats.frames == 1);
++		CHECK((p.stats.bad_crc | p.stats.too_long | p.stats.bad_length | p.stats.bad_type | p.stats.bad_magic |
++		       p.stats.bad_frame | p.stats.noise | p.stats.timeouts) == 0);
++		if (f.result != USRPS_RES_FRAME) {
++			continue;	// reported above: no frame to compare
++		}
++		CHECK(f.plen == plen && memcmp(f.payload, payload, plen) == 0);
++		uint8_t back[USRPS_MAX_FRAME];
++
++		CHECK(usrps_frame(back, sizeof back, f.payload, f.plen) == wlen);
++		CHECK(memcmp(back, wire, wlen) == 0);
++		if (f.kind == USRPS_AUDIO) {
++			CHECK(f.seq == seq && f.keyup == keyup && f.type == USRP_TYPE_VOICE_ULAW);
++			CHECK(f.samples == (plen == USRP_ULAW_LEN ? USRP_FRAME_SAMPLES : 0));
++			CHECK(plen == USRP_ULAW_LEN || (!keyup && plen == USRP_HEADER_LEN));
++		} else {
++			CHECK(f.kind == USRPS_SESSION && f.sid == sid);
++		}
++	}
++}
++
++// Every single-byte flip of a keyed frame is refused — mostly by the CRC, the length by the oversize rule, the
++// start byte as noise — and none of the 197 x 255 mutations ever yields a frame
++static void case_byte_flip_sweep(void)
++{
++	const usrps_vec_t *v = find_vector("host-tx-ulaw-silence");
++	unsigned seen_bad_crc = 0, seen_too_long = 0, seen_noise = 0;
++
++	for (size_t pos = 0; pos < v->hex_len; pos++) {
++		for (unsigned flip = 1; flip <= 255; flip++) {
++			uint8_t m[USRPS_MAX_FRAME];
++
++			memcpy(m, v->hex, v->hex_len);
++			m[pos] ^= (uint8_t)flip;
++			fresh();
++			size_t taken = usrps_feed(&p, m, v->hex_len, 1000, &f);
++
++			CHECK(f.result != USRPS_RES_FRAME);
++			CHECK(p.stats.frames == 0);
++			if (pos == 0) {
++				CHECK(f.result == USRPS_RES_NONE && taken == v->hex_len);	// not our start: noise
++				CHECK(p.stats.noise == v->hex_len);
++				seen_noise++;
++			} else if (pos <= 2 && (uint16_t)((m[1] | (m[2] << 8)) ) > USRPS_MAX_PAYLOAD) {
++				CHECK(f.result == USRPS_RES_TOO_LONG && taken == 3);
++				seen_too_long++;
++			} else {
++				CHECK(f.result == USRPS_RES_BAD_CRC);
++				seen_bad_crc++;
++			}
++		}
++	}
++	CHECK(seen_bad_crc > 0 && seen_too_long > 0 && seen_noise > 0);
++	CHECK(seen_bad_crc + seen_too_long + seen_noise == v->hex_len * 255);
++	// And the parser is still healthy after 50 k mutations
++	fresh();
++	CHECK(usrps_feed(&p, v->hex, v->hex_len, 1000, &f) == v->hex_len && f.result == USRPS_RES_FRAME);
++}
++
++// The one-owner demux (hostlink.h): the debug link's own parser and the codec, each fed the other's start bytes
++// inside its payload, consume exactly their own frames through the boundary rule the host link applies
++static const hostlink_side_t *side2;
++static unsigned dbg_frames;
++static unsigned dbg_bytes;
++static uint8_t dbg_reply[DL_HDR + DL_REPLY_MAX + 2];
++
++void hostlink_set_side_protocol2(const hostlink_side_t *side)
++{
++	side2 = side;
++}
++
++static size_t dbg_handler(uint8_t cmd, const uint8_t *req, uint16_t len, uint8_t *out, size_t cap)
++{
++	(void)cap;
++	dbg_frames++;
++	CHECK(cmd == DL_CMD_PING && len == 3);
++	CHECK(req[0] == 0xA6 && req[1] == 0x5A && req[2] == 0x00);	// the 0xA6 stayed the debug frame's payload
++	out[0] = DL_ST_OK;
++	return 1;
++}
++
++static void dbg_write(const uint8_t *buf, size_t len)
++{
++	(void)buf;
++	dbg_bytes += (unsigned)len;
++}
++
++static void case_interleaved_debug_frame(void)
++{
++	const usrps_vec_t *enter = find_vector("enter-dmr");
++	dl_parser_t dl;
++
++	usrp_serial_start();
++	CHECK(side2 != NULL);
++	CHECK(side2->start == USRPS_START);
++
++	dl_parser_init(&dl);
++	dbg_frames = 0;
++	dbg_bytes = 0;
++
++	// The vectors' reference debug frame, then a session frame: the debug parser must take its own frame whole —
++	// its payload's 0xA6 is not a start for it — and the codec takes what follows
++	uint8_t stream[64];
++	size_t total = 0;
++
++	memcpy(stream, usrps_dbg_frame, sizeof usrps_dbg_frame);
++	total += sizeof usrps_dbg_frame;
++	memcpy(stream + total, enter->hex, enter->hex_len);
++	total += enter->hex_len;
++
++	uint32_t now = 1000;
++	size_t off = 0, noise = 0, dbg_taken = 0, serial_taken = 0;
++
++	while (off < total) {
++		size_t n = 0;
++
++		if (dl_parser_in_frame(&dl, now)) {
++			n = dl_parser_feed(&dl, stream + off, total - off, now, dbg_handler, dbg_write, dbg_reply);
++			dbg_taken += n;
++		} else if (side2->in_frame(now)) {
++			n = side2->feed(stream + off, total - off, now);
++			serial_taken += n;
++		} else if (stream[off] == DL_SOF1) {
++			n = dl_parser_feed(&dl, stream + off, total - off, now, dbg_handler, dbg_write, dbg_reply);
++			dbg_taken += n;
++		} else if (stream[off] == side2->start) {
++			n = side2->feed(stream + off, total - off, now);
++			serial_taken += n;
++		} else {
++			noise++;		// what the host link would hand its other protocols
++			n = 1;
++		}
++		CHECK(n > 0);
++		off += n;
++	}
++	CHECK(dbg_frames == 1);			// the debug frame was dispatched, 0xA6 payload and all
++	CHECK(dbg_bytes == DL_HDR + 1 + 2);	// and answered
++	CHECK(dbg_taken == sizeof usrps_dbg_frame);
++	CHECK(serial_taken == enter->hex_len);	// the session frame is the codec's, whole
++	CHECK(noise == 0);
++
++	// The reverse: a session frame whose TLVs carry 0xA5 0x5A — the demux never scans into it, and the debug
++	// link sees nothing
++	uint8_t payload[8] = { USRPS_ID_STATUS, USRPS_TLV_BADF, 4, 0xA5, 0x5A, 0xA5, 0x5A };
++	uint8_t wire[USRPS_MAX_FRAME];
++
++	size_t wlen = usrps_frame(wire, sizeof wire, payload, 7);
++
++	CHECK(wlen == 12);
++	dbg_frames = 0;
++	off = 0;
++	serial_taken = 0;
++	while (off < wlen) {
++		size_t n = 0;
++
++		if (dl_parser_in_frame(&dl, now)) {
++			n = dl_parser_feed(&dl, wire + off, wlen - off, now, dbg_handler, dbg_write, dbg_reply);
++			dbg_taken += n;
++		} else if (side2->in_frame(now)) {
++			n = side2->feed(wire + off, wlen - off, now);
++			serial_taken += n;
++		} else if (wire[off] == DL_SOF1) {
++			n = dl_parser_feed(&dl, wire + off, wlen - off, now, dbg_handler, dbg_write, dbg_reply);
++			dbg_taken += n;
++		} else if (wire[off] == side2->start) {
++			n = side2->feed(wire + off, wlen - off, now);
++			serial_taken += n;
++		} else {
++			noise++;
++			n = 1;
++		}
++		CHECK(n > 0);
++		off += n;
++	}
++	CHECK(dbg_frames == 0);
++	CHECK(serial_taken == wlen);
++}
++
++
++// --- the session layer (OR-E 4-5): Enter / Leave / Status, the arbitration, the stable error codes ---
++// The fakes stand in for what the firmware build links (the radio view, the port's owner, the host PTT request,
++// the reply path); the mux is the real one (audio_mux.c) wrapped around a fake PCM stream, so the session's
++// effect on the stream the radio's own users share is asserted, not mocked. Everything enters through the real
++// side protocol registration (usrp_serial_start -> hostlink_set_side_protocol2), never a private back door
++
++#include "usbaudio/audio_mux.h"
++#include "radio/radio.h"
++#include "radio/beep.h"
++#include "hostlink/hostlink_view.h"
++#include "board.h"
++
++radio_view_t hostlink_view;			// hostlink_view.h: the host link task's copy, ours to drive
++static radio_view_t tview;			// what radio_get_view hands the session
++static hostlink_mode_t fake_link_mode;
++static bool fake_network_mode, fake_beep_busy;
++static int ptt_host_calls, ptt_host_last = -1;
++static uint8_t wire[1 << 17];			// what the session wrote to the host: the 10 s stream case is ~100 KB
++static size_t wire_len;
++static uint32_t sink_gate_ms;			// 0: the port takes everything; else one write per this many ms (a slow link)
++static uint32_t sink_now, sink_last_ms;		// the fake clock the gate reads (the test drives it), and its last accept
++static bool sink_ever;
++
++hostlink_mode_t hostlink_mode(void) { return fake_link_mode; }
++bool hostlink_network_mode(void) { return fake_network_mode; }
++void radio_req_ptt_host(bool down) { ptt_host_calls++; ptt_host_last = down; }
++void radio_get_view(radio_view_t *v) { *v = tview; }
++bool beep_busy(void) { return fake_beep_busy; }
++size_t hostlink_write(const uint8_t *buf, size_t len)
++{
++	if (sink_gate_ms != 0 && sink_ever && (sink_now - sink_last_ms) < sink_gate_ms) {
++		return 0;			// the port is busy: a sink slower than the audio, whole frames or nothing
++	}
++	if (sink_gate_ms != 0) {
++		sink_last_ms = sink_now;
++		sink_ever = true;
++	}
++	if (wire_len + len <= sizeof wire) {
++		memcpy(wire + wire_len, buf, len);
++		wire_len += len;
++	}
++	return len;
++}
++
++// The fake PCM stream: the mux registers its block callback, the test delivers the codec's blocks by hand
++static audio_block_cb_t stream_cb;
++static void *stream_ctx;
++static bool fake_running;
++static hal_audio_t fake_audio;
++static hal_audio_tap_t fake_tap;
++static int dmr_cb_blocks, beep_cb_blocks;
++static int16_t blk_mic[AUDIO_BLOCK_SAMPLES], blk_spk[AUDIO_BLOCK_SAMPLES];
++
++static bool fake_start(audio_block_cb_t cb, void *ctx)
++{
++	stream_cb = cb;
++	stream_ctx = ctx;
++	fake_running = true;
++	return true;
++}
++
++static void fake_stop(void)
++{
++	fake_running = false;
++}
++
++static void codec_block(void)
++{
++	if (fake_running && stream_cb != NULL) {
++		stream_cb(blk_mic, blk_spk, stream_ctx);
++	}
++}
++
++static void dmr_block(const int16_t *mic, int16_t *spk, void *ctx)
++{
++	(void)mic;
++	(void)ctx;
++	dmr_cb_blocks++;
++	for (size_t i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		spk[i] = (int16_t)(100 + i);
++	}
++}
++
++static void beep_block(const int16_t *mic, int16_t *spk, void *ctx)
++{
++	(void)mic;
++	(void)ctx;
++	beep_cb_blocks++;
++	for (size_t i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		spk[i] = (int16_t)(900 - (int)i);
++	}
++}
++
++const board_t board = { .audio = &fake_audio, .audio_tap = &fake_tap };
++
++// A parsed reply from the wire: a STATUS (all seven TLVs) or an ERROR (REASON)
++typedef struct {
++	bool is_status;
++	int mode, state, cos, reason, codec, rxsrc;
++	long badf;
++} reply_t;
++
++static void fill_reply(reply_t *r, const usrps_frame_t *fr)
++{
++	memset(r, 0, sizeof *r);
++	r->is_status = (fr->sid == USRPS_ID_STATUS);
++	r->mode = r->state = r->cos = r->reason = r->codec = r->rxsrc = -1;
++	r->badf = -1;
++	uint16_t off = 1;
++
++	while (off + 2u <= fr->plen) {
++		uint8_t id = fr->payload[off], vlen = fr->payload[off + 1];
++		const uint8_t *val = fr->payload + off + 2;
++
++		if (id == USRPS_TLV_MODE && vlen == 1) {
++			r->mode = val[0];
++		} else if (id == USRPS_TLV_STATE && vlen == 1) {
++			r->state = val[0];
++		} else if (id == USRPS_TLV_COS && vlen == 1) {
++			r->cos = val[0];
++		} else if (id == USRPS_TLV_REASON && vlen == 1) {
++			r->reason = val[0];
++		} else if (id == USRPS_TLV_CODEC && vlen == 1) {
++			r->codec = val[0];
++		} else if (id == USRPS_TLV_RXSRC && vlen == 1) {
++			r->rxsrc = val[0];
++		} else if (id == USRPS_TLV_BADF && vlen == 4) {
++			r->badf = (long)val[0] | ((long)val[1] << 8) | ((long)val[2] << 16) | ((long)val[3] << 24);
++		}
++		off = (uint16_t)(off + 2u + vlen);
++	}
++}
++
++// Everything the session has written so far, parsed; the wire is consumed
++static int take_replies(reply_t *r, int max)
++{
++	usrps_parser_t q;
++	usrps_frame_t fr;
++	int n = 0;
++
++	usrps_init(&q);
++	for (size_t off = 0; off < wire_len;) {
++		size_t taken = usrps_feed(&q, wire + off, wire_len - off, 100000, &fr);
++
++		CHECK(taken > 0);
++		off += taken;
++		if (fr.result != USRPS_RES_FRAME) {
++			CHECK(!"a reply the session wrote did not parse");
++			continue;
++		}
++		CHECK(fr.kind == USRPS_SESSION);
++		CHECK(fr.sid == USRPS_ID_STATUS || fr.sid == USRPS_ID_ERROR);
++		CHECK(n < max);
++		if (n < max) {
++			fill_reply(&r[n++], &fr);
++		}
++	}
++	wire_len = 0;
++	return n;
++}
++
++static const hal_audio_t *wrapped;	// the stream the radio's own users take
++
++static void session_fresh(void)
++{
++	usrp_serial_start();		// the real entry: the parser, the session, the side registration
++	CHECK(side2 != NULL);
++	wire_len = 0;
++	sink_gate_ms = 0;		// the port takes everything until a case slows it
++	sink_ever = false;
++	sink_now = sink_last_ms = 0;
++	memset(&tview, 0, sizeof tview);
++	tview.ch.mode = RADIO_MODE_DMR;
++	fake_tap.caps = AUDIO_TAP_FM_RX | AUDIO_TAP_FM_TX;
++	fake_link_mode = HOSTLINK_IDLE;
++	fake_network_mode = false;
++	fake_beep_busy = false;
++	ptt_host_calls = 0;
++	ptt_host_last = -1;
++	dmr_cb_blocks = beep_cb_blocks = 0;
++	fake_running = false;
++	stream_cb = NULL;
++	memset(blk_mic, 0, sizeof blk_mic);
++	memset(blk_spk, 0, sizeof blk_spk);
++	audio_mux_aprs_rx(false);
++	audio_mux_reset();
++	fake_audio.start = fake_start;
++	fake_audio.stop = fake_stop;
++	wrapped = audio_mux_wrap(&fake_audio);
++	CHECK(wrapped != NULL);
++}
++
++// A golden vector's bytes through the real side protocol entry
++static void side_feed_hex(const usrps_vec_t *v, uint32_t now)
++{
++	size_t off = 0;
++
++	while (off < v->hex_len) {
++		size_t n = side2->feed(v->hex + off, v->hex_len - off, now);
++
++		CHECK(n > 0);
++		off += n;
++	}
++}
++
++// Raw framed bytes the same way (an Enter without a MODE TLV, a wrecked frame)
++static void side_feed_raw(const uint8_t *buf, size_t len, uint32_t now)
++{
++	size_t off = 0;
++
++	while (off < len) {
++		size_t n = side2->feed(buf + off, len - off, now);
++
++		CHECK(n > 0);
++		off += n;
++	}
++}
++
++static void case_session_enter_status(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	const usrps_vec_t *fm = find_vector("enter-fm");
++	reply_t r[4];
++
++	session_fresh();
++	tview.state = RS_RX;			// squelch open: the answer's COS
++	side_feed_hex(dmr, 1000);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status);
++	CHECK(r[0].state == USRPS_ST_OPEN && r[0].mode == USRPS_MODE_DMR);
++	CHECK(r[0].codec == 0);			// ulaw-8k: the only codec in v1
++	CHECK(r[0].rxsrc == 1);			// DMR decoded: the stream's output
++	CHECK(r[0].cos == 1 && r[0].reason == 0 && r[0].badf == 0);
++	CHECK(usrp_serial_open());
++	// the stream runs for the host, and its blocks land in the receive ring
++	audio_mux_stats_t st;
++
++	audio_mux_service(1000);
++	CHECK(fake_running);
++	codec_block();
++	audio_mux_stats(&st);
++	CHECK(st.starts == 1);
++	CHECK(audio_mux_host_avail() == AUDIO_BLOCK_SAMPLES);
++	// Enter FM replaces the session (a page reload must not lock the radio out)
++	side_feed_hex(fm, 1010);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].mode == USRPS_MODE_FM && r[0].rxsrc == 2 && r[0].state == USRPS_ST_OPEN);
++	CHECK(audio_mux_host_avail() == 0);		// nothing stale: the replacement passed RX_OFF, which clears the ring
++}
++
++static void case_session_cps_busy(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[4];
++
++	session_fresh();
++	fake_link_mode = HOSTLINK_CPS;		// a codeplug session owns the port
++	side_feed_hex(dmr, 1000);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(!r[0].is_status && r[0].reason == USRPS_ERR_BUSY_PORT);
++	CHECK(!usrp_serial_open());
++	audio_mux_stats_t st;
++
++	audio_mux_service(1000);
++	CHECK(!fake_running);
++	audio_mux_stats(&st);
++	CHECK(st.starts == 0);			// the mux's start count did not move
++	CHECK(audio_mux_host_avail() == 0);
++	// the port back to idle: the same Enter is accepted
++	fake_link_mode = HOSTLINK_IDLE;
++	side_feed_hex(dmr, 1010);
++	CHECK(take_replies(r, 4) == 1 && r[0].is_status);
++	CHECK(usrp_serial_open());
++}
++
++static void case_session_local_ptt_preempts(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 4);			// the Enter Status
++	audio_mux_service(1000);
++	CHECK(fake_running);
++	// the audio path keys: the session asks the radio, as usrp_net does
++	CHECK(usrp_serial_host_ptt(true));
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_HOST_TX);
++	codec_block();
++	audio_mux_stats_t st;
++
++	audio_mux_stats(&st);
++	CHECK(st.tx_blocks == 1);		// the host's audio replaced the microphone
++	// the local operator keys: radio_sm's takeover publishes host_audio false, state RS_TX
++	tview.state = RS_TX;
++	tview.host_audio = false;
++	usrp_serial_poll(1020, true);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].reason == USRPS_ERR_PREEMPTED && r[0].state == USRPS_ST_OPEN);
++	codec_block();
++	audio_mux_stats(&st);
++	CHECK(st.tx_blocks == 1);		// the microphone is the source again
++	CHECK(ptt_host_calls == 1);		// the session never keys or unkeys the local operator's radio
++	// host TX is refused until the key releases
++	CHECK(!usrp_serial_host_ptt(true));
++	CHECK(ptt_host_calls == 1);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].reason == USRPS_ERR_PREEMPTED);
++	// the release: host TX works again, and unkeys cleanly. The block from under the local key is still in
++	// the ring, and an open squelch would send it (todo 5's path); this case is about the session's answers,
++	// so the ring is emptied before the squelch opens
++	int16_t drain[AUDIO_BLOCK_SAMPLES];
++
++	CHECK(audio_mux_host_read(drain, AUDIO_BLOCK_SAMPLES) == AUDIO_BLOCK_SAMPLES);
++	tview.state = RS_RX;
++	usrp_serial_poll(1040, true);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].reason == 0);
++	CHECK(usrp_serial_host_ptt(true));
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 1);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_HOST_TX);
++	CHECK(usrp_serial_host_ptt(false));
++	CHECK(ptt_host_last == 0);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN);
++}
++
++static void case_session_leave_then_radio_audio(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	const usrps_vec_t *leave = find_vector("leave");
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 4);
++	audio_mux_service(1000);
++	codec_block();
++	codec_block();
++	audio_mux_stats_t st;
++
++	audio_mux_stats(&st);
++	uint32_t blocks_before = st.blocks;
++	uint32_t avail_before = audio_mux_host_avail();
++
++	CHECK(avail_before == 2 * AUDIO_BLOCK_SAMPLES);
++	CHECK(usrp_serial_host_ptt(true));	// keyed: Leave has an unkey to do
++	take_replies(r, 4);
++	side_feed_hex(leave, 1010);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_CLOSED);
++	CHECK(!usrp_serial_open());
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);	// the host's transmission released
++	audio_mux_service(1010);
++	CHECK(!fake_running);					// nobody wants the stream: the mux stopped it
++	// a DMR call still plays: the radio's user starts the stream through the wrapper
++	CHECK(wrapped->start(dmr_block, NULL));
++	codec_block();
++	CHECK(dmr_cb_blocks == 1);
++	// a beep still plays after the call
++	wrapped->stop();
++	CHECK(wrapped->start(beep_block, NULL));
++	codec_block();
++	CHECK(beep_cb_blocks == 1);
++	// the mux was never reset: its counters carry over, and the wrapped stream still routes
++	audio_mux_stats(&st);
++	CHECK(st.blocks == blocks_before + 2);
++	CHECK(audio_mux_host_avail() == avail_before);	// no new samples for a gone session
++}
++
++static void case_session_enter_refusals(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	const usrps_vec_t *fm = find_vector("enter-fm");
++	reply_t r[4];
++
++	session_fresh();
++	// FM without the tap: refused fm_unavailable, and the session stays possible for DMR
++	fake_tap.caps = 0;
++	side_feed_hex(fm, 1000);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(!r[0].is_status && r[0].reason == USRPS_ERR_FM_UNAVAILABLE);
++	side_feed_hex(dmr, 1010);
++	CHECK(take_replies(r, 4) == 1 && r[0].is_status && r[0].mode == USRPS_MODE_DMR);
++	// Enter while the radio transmits locally: preempted
++	session_fresh();
++	tview.state = RS_TX;
++	side_feed_hex(dmr, 1000);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(!r[0].is_status && r[0].reason == USRPS_ERR_PREEMPTED);
++	// Enter without a MODE TLV: unsupported_mode
++	session_fresh();
++	uint8_t payload[1] = { USRPS_ID_ENTER };
++	uint8_t frame[8];
++	size_t n = usrps_frame(frame, sizeof frame, payload, sizeof payload);
++
++	CHECK(n == 6);
++	side_feed_raw(frame, n, 1000);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(!r[0].is_status && r[0].reason == USRPS_ERR_UNSUPPORTED_MODE);
++	// the pure arbitration, for the cases a const board cannot play: no audio path, PPP's port
++	usrps_enter_t e = {
++		.mode = HOSTLINK_IDLE, .network_mode = true, .local_tx = false, .audio = true, .fm_tap = true,
++		.mode_req = USRPS_MODE_DMR,
++	};
++
++	CHECK(usrps_enter_refusal(&e) == USRPS_ERR_BUSY_PORT);
++	e.network_mode = false;
++	e.audio = false;
++	CHECK(usrps_enter_refusal(&e) == USRPS_ERR_NO_AUDIO);
++	e.audio = true;
++	e.mode_req = 7;
++	CHECK(usrps_enter_refusal(&e) == USRPS_ERR_UNSUPPORTED_MODE);
++}
++
++static void case_session_audio_without_enter(void)
++{
++	const usrps_vec_t *audio_v = find_vector("radio-rx-ulaw-max-frame");
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(audio_v, 5000);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(!r[0].is_status && r[0].reason == USRPS_ERR_REBOOTED);
++	side_feed_hex(audio_v, 5100);
++	CHECK(take_replies(r, 4) == 0);		// at most one a second
++	side_feed_hex(audio_v, 6100);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(!r[0].is_status && r[0].reason == USRPS_ERR_REBOOTED);
++	// a fresh Enter starts a session normally after that
++	side_feed_hex(dmr, 6200);
++	CHECK(take_replies(r, 4) == 1 && r[0].is_status);
++	CHECK(usrp_serial_open());
++}
++
++static void case_session_heartbeat_and_badf(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 4);			// the Enter Status, its own reply
++	usrp_serial_poll(1500, true);
++	CHECK(take_replies(r, 4) == 0);		// quiet air, not yet a second
++	usrp_serial_poll(2100, true);
++	CHECK(take_replies(r, 4) == 1);		// the heartbeat: at least once a second while open
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN);
++	// a wrecked frame (bad CRC) counts in BADF and reaches the next heartbeat
++	uint8_t wreck[USRPS_MAX_FRAME];
++
++	memcpy(wreck, dmr->hex, dmr->hex_len);
++	wreck[6] ^= 0xFF;
++	side_feed_raw(wreck, dmr->hex_len, 2200);
++	CHECK(take_replies(r, 4) == 0);		// refused, never answered, never applied
++	usrp_serial_poll(3200, true);
++	CHECK(take_replies(r, 4) == 1);
++	CHECK(r[0].is_status && r[0].badf == 1);
++}
++
++static void case_session_port_drop(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 4);
++	CHECK(usrp_serial_host_ptt(true));
++	take_replies(r, 4);
++	usrp_serial_poll(1010, false);		// the port's connected() dropped
++	CHECK(!usrp_serial_open());
++	CHECK(ptt_host_last == 0);		// unkeyed: a dead cable cannot hold the transmitter
++	CHECK(take_replies(r, 4) == 0);		// nothing could carry a reply
++}
++
++// A host that sends STATUS as a heartbeat and then goes silent has crashed: the session ends. One that never sends it
++// (the wire contract has no heartbeat) keeps its session
++static void case_session_host_idle(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	const uint8_t status = USRPS_ID_STATUS;
++	uint8_t frame[USRPS_MAX_FRAME];
++	size_t n = usrps_frame(frame, sizeof frame, &status, 1);
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 4);
++	usrp_serial_poll(60000, true);
++	CHECK(usrp_serial_open());		// no heartbeat was ever sent: no idle rule
++	side_feed_raw(frame, n, 60000);
++	usrp_serial_poll(64999, true);
++	CHECK(usrp_serial_open());
++	usrp_serial_poll(65000, true);
++	CHECK(!usrp_serial_open());
++}
++
++static void case_session_owner_change_ends(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 4);
++	CHECK(usrp_serial_open());
++	fake_link_mode = HOSTLINK_CPS;		// another host-link protocol took the port
++	usrp_serial_poll(1010, true);
++	CHECK(!usrp_serial_open());		// the port has one owner; the session ended silently
++}
++
++static void case_session_rx_suspended(void)
++{
++	session_fresh();
++	CHECK(!usrp_serial_rx_suspended());
++	fake_beep_busy = true;
++	CHECK(usrp_serial_rx_suspended());	// a beep owns the receive audio while it plays
++	fake_beep_busy = false;
++	audio_mux_aprs_rx(true);
++	CHECK(usrp_serial_rx_suspended());	// the APRS monitor is listening on the stream's input
++	audio_mux_aprs_rx(false);
++	CHECK(!usrp_serial_rx_suspended());
++}
++
++// --- the transmit path (OR-E 5): the receive audio to the host, one type-6 µ-law datagram per 20 ms block ---
++// The producer is a fake radio user on the wrapped stream (the DMR decoder's stand-in) whose blocks carry a
++// known pattern; the mux, the codec, the framing and the session are all real, and every frame on the wire is
++// decoded through usrp_parse exactly as the host reads it
++
++static uint32_t tx_block_no;			// the pattern's block ordinal, one per 20 ms of air
++
++static void tx_block(const int16_t *mic, int16_t *spk, void *ctx)
++{
++	(void)mic;
++	(void)ctx;
++	for (size_t i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		spk[i] = (int16_t)(tx_block_no * 61 + (int)i);	// <= 30 659 over 500 blocks: inside µ-law's clip
++	}
++	tx_block_no++;
++}
++
++// One emitted audio frame, as the checker below sees it: the decoded header and the 160 µ-law bytes
++typedef void (*tx_check_fn)(const usrp_header_t *h, const uint8_t *ulaw);
++
++static uint32_t tx_seq_next;			// the next frame's sequence number: contiguous unless frames were dropped
++static int tx_keyup;				// the frames' keyup, -1 = whatever the squelch said
++static bool tx_silent;				// the frames carry µ-law silence, not the ring's samples
++static uint32_t tx_block_at;			// the pattern block a frame with samples carries
++
++static void tx_check(const usrp_header_t *h, const uint8_t *ulaw)
++{
++	CHECK(h->seq == tx_seq_next);
++	tx_seq_next++;
++	if (tx_keyup >= 0) {
++		CHECK(h->keyup == (tx_keyup != 0));
++	}
++	for (int i = 0; i < USRP_FRAME_SAMPLES; i++) {
++		int16_t s = tx_silent ? 0 : (int16_t)(tx_block_at * 61 + i);
++
++		CHECK(ulaw[i] == usrp_ulaw_encode(s));
++	}
++	if (!tx_silent) {
++		tx_block_at++;
++	}
++}
++
++// The slow sink's checker: drop-oldest leaves gaps, so the numbers only have to keep counting up
++static void tx_check_gaps(const usrp_header_t *h, const uint8_t *ulaw)
++{
++	(void)ulaw;
++	CHECK(h->keyup);
++	CHECK(h->seq >= tx_seq_next);
++	tx_seq_next = h->seq + 1;
++}
++
++// Everything the session wrote, parsed as the host would: whole frames only, each audio datagram through
++// usrp_parse (only type 6 ever appears - D10), each session frame skipped (the cases above own those). fn
++// (may be NULL) sees every audio frame's header and its 160 µ-law bytes. Returns the audio frames; the wire
++// is consumed
++static int take_tx_frames(tx_check_fn fn)
++{
++	usrps_parser_t q;
++	usrps_frame_t fr;
++	int n = 0;
++
++	usrps_init(&q);
++	for (size_t off = 0; off < wire_len;) {
++		size_t taken = usrps_feed(&q, wire + off, wire_len - off, 100000, &fr);
++
++		CHECK(taken > 0);
++		off += taken;
++		if (fr.result == USRPS_RES_FRAME && fr.kind == USRPS_AUDIO) {
++			usrp_header_t h;
++			size_t samples;
++
++			CHECK(usrp_parse(fr.payload, fr.plen, &h, NULL, &samples) == USRP_PARSE_OK);
++			CHECK(samples == USRP_FRAME_SAMPLES);
++			CHECK(h.type == USRP_TYPE_VOICE_ULAW);		// never type 0, never PCM: the only serial type
++			if (fn != NULL) {
++				fn(&h, fr.payload + USRP_HEADER_LEN);
++			}
++			n++;
++		} else if (fr.result != USRPS_RES_FRAME) {
++			CHECK(!"the transmit path wrote something that is not a whole frame");
++		}
++	}
++	CHECK(!usrps_in_frame(&q, 100000));	// nothing torn: no half-written frame ever reaches the wire
++	CHECK(q.stats.noise == 0);		// every byte the session wrote belongs to a whole, CRC-valid frame
++	wire_len = 0;
++	return n;
++}
++
++// A session with its receive audio running: entered, the stream started, a fake call on the air
++static void tx_session_open(const usrps_vec_t *dmr)
++{
++	reply_t r[4];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	CHECK(take_replies(r, 4) == 1);		// the Enter Status
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN);
++	audio_mux_service(1000);			// the stream runs for the host
++	CHECK(fake_running);
++	CHECK(wrapped->start(tx_block, NULL));	// a received call: the pattern is the decoded audio
++	tview.state = RS_RX;			// the squelch is open
++	tx_block_no = 0;
++}
++
++static void case_tx_stream(void)
++{
++	tx_session_open(find_vector("enter-dmr"));
++	// 10 s at 50 blocks a second: the whole stream, every frame out the moment it is made
++	for (uint32_t t = 1020; t < 1020u + 10000u; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	CHECK(audio_mux_host_avail() == 0);		// the ring never backed up
++	usrps_tx_stats_t st;
++
++	usrp_serial_tx_stats(&st);
++	CHECK(st.frames == 500 && st.tx_dropped == 0);
++	tx_seq_next = 0;
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 0;
++	CHECK(take_tx_frames(tx_check) == 500);	// 500 contiguous sequence numbers, one per 20 ms of audio
++}
++
++static void case_tx_squelch_and_tail(void)
++{
++	tx_session_open(find_vector("enter-dmr"));
++	// the squelch is open: keyed frames
++	for (uint32_t t = 1020; t < 1060; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 0;
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 0;
++	CHECK(take_tx_frames(tx_check) == 2);
++	// it closes: one keyup-0 squelch tail, then nothing while the air is quiet
++	tview.state = RS_IDLE;
++	for (uint32_t t = 1060; t < 1120; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 2;
++	tx_keyup = 0;
++	tx_silent = true;			// the tail's payload: µ-law silence, the encode's positive zero
++	CHECK(take_tx_frames(tx_check) == 1);
++	CHECK(audio_mux_host_avail() == 0);	// the quiet blocks were still read: nothing stale waits in the ring
++	// it reopens: the frames resume, numbering on from the tail
++	tview.state = RS_RX;
++	for (uint32_t t = 1120; t < 1160; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 3;
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 5;			// the two quiet blocks were pattern blocks too: the producer ran on
++	CHECK(take_tx_frames(tx_check) == 2);
++}
++
++static void case_tx_host_ptt_is_half_duplex(void)
++{
++	tx_session_open(find_vector("enter-dmr"));
++	// a backlog the port would not take: six blocks, four queue, the two oldest drop
++	sink_gate_ms = 0xFFFFFFFFu;		// the port refuses everything
++	sink_ever = true;
++	for (uint32_t t = 1020; t < 1140; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	usrps_tx_stats_t st;
++
++	usrp_serial_tx_stats(&st);
++	CHECK(st.frames == 6 && st.tx_dropped == 2);
++	// the host keys: the backlog dies with the flip (D8 - it would play after the host's own transmission),
++	// and while the host transmits the radio sends nothing at all
++	CHECK(usrp_serial_host_ptt(true));
++	for (uint32_t t = 1140; t < 1200; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	CHECK(usrp_serial_host_ptt(false));
++	sink_gate_ms = 0;			// the port takes everything again
++	for (uint32_t t = 1200; t < 1240; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	usrp_serial_tx_stats(&st);
++	CHECK(st.frames == 8);
++	CHECK(st.tx_dropped == 2);		// the keyed backlog was cleared, not dropped: the counter did not move
++	tx_seq_next = 6;			// seqs 0-5 went with the cleared queue; the stream numbers on from 6
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 9;			// blocks 0-8 are behind us: six queued, three discarded under the host's key
++	CHECK(take_tx_frames(tx_check) == 2);
++	CHECK(audio_mux_host_avail() == 0);
++}
++
++static void case_tx_suspended_silence(void)
++{
++	tx_session_open(find_vector("enter-dmr"));
++	for (uint32_t t = 1020; t < 1060; t += 20) {		// the call's first two blocks
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 0;
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 0;
++	CHECK(take_tx_frames(tx_check) == 2);
++	// a beep owns the receive audio: the frames keep flowing - µ-law silence, not the beep
++	fake_beep_busy = true;
++	for (uint32_t t = 1060; t < 1100; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 2;
++	tx_keyup = 1;				// the squelch is still open: keyup says what the radio hears, not what it forwards
++	tx_silent = true;
++	CHECK(take_tx_frames(tx_check) == 2);
++	CHECK(audio_mux_host_avail() == 0);		// the beep's blocks were read and dropped, not hoarded
++	// the APRS monitor listening is the same rule
++	fake_beep_busy = false;
++	audio_mux_aprs_rx(true);
++	for (uint32_t t = 1100; t < 1140; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 4;
++	tx_keyup = 1;
++	tx_silent = true;
++	CHECK(take_tx_frames(tx_check) == 2);
++	// back to the call: the pattern again
++	audio_mux_aprs_rx(false);
++	for (uint32_t t = 1140; t < 1180; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	tx_seq_next = 6;
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 6;			// the six suspended blocks were pattern blocks too: the producer ran on
++	CHECK(take_tx_frames(tx_check) == 2);
++}
++
++static void case_tx_slow_sink(void)
++{
++	tx_session_open(find_vector("enter-dmr"));
++	// a sink one frame per 40 ms against audio at 50 a second: the queue bounds the backlog, drops its oldest,
++	// and never tears a frame
++	sink_gate_ms = 40;
++	for (uint32_t t = 1020; t < 1020u + 4000u; t += 20) {
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	sink_gate_ms = 0;			// the port frees up
++	for (uint32_t t = 5020; t < 5060; t += 20) {	// the backlog drains, the stream resumes
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	usrps_tx_stats_t st;
++
++	usrp_serial_tx_stats(&st);
++	CHECK(st.tx_dropped > 0);			// the queue overflowed: drop-oldest kept it bounded
++	tx_seq_next = 0;
++	int n = take_tx_frames(tx_check_gaps);
++
++	CHECK(n >= 100);					// one frame per 40 ms: the sink took most of the stream
++	CHECK(st.frames == (uint32_t)n + st.tx_dropped);	// every frame either left whole or was counted as a drop
++	// the frame after the drops: contiguous, CRC-valid, out the moment it is made
++	sink_now = 5060;
++	codec_block();
++	usrp_serial_poll(5060, true);
++	tx_seq_next = 202;			// 200 gated blocks and 2 after: this block is the 203rd, its seq the 203rd too
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 202;
++	CHECK(take_tx_frames(tx_check) == 1);
++}
++
++static void case_tx_queue_drops_oldest(void)
++{
++	tx_session_open(find_vector("enter-dmr"));
++	sink_gate_ms = 0xFFFFFFFFu;		// the port takes nothing: the queue fills
++	sink_ever = true;
++	for (uint32_t t = 1020; t < 1140; t += 20) {	// six blocks: four queue, the oldest two are dropped
++		sink_now = t;
++		codec_block();
++		usrp_serial_poll(t, true);
++	}
++	usrps_tx_stats_t st;
++
++	usrp_serial_tx_stats(&st);
++	CHECK(st.frames == 6 && st.tx_dropped == 2);
++	sink_gate_ms = 0;			// the port frees up: exactly the four newest leave, in order
++	usrp_serial_poll(1140, true);
++	tx_seq_next = 2;			// the oldest two are the counted drops
++	tx_keyup = 1;
++	tx_silent = false;
++	tx_block_at = 2;
++	CHECK(take_tx_frames(tx_check) == 4);
++}
++
++// --- the receive path (todo 6, OR-E 6): the host's audio and PTT, in through the real side entry ---
++// The host's datagrams are built with the shipped codec (usrp_pack) and framed with the session's own framing;
++// the DMR stand-in on the wrapped stream captures what the encoder would put on the air, so the push's whole
++// journey - µ-law decode, jitter buffer, the mux's microphone replacement - is asserted, not mocked
++
++static uint32_t host_seq;		// the host's datagram numbers, one per frame it sends
++static int16_t enc_mic[AUDIO_BLOCK_SAMPLES];	// what the DMR stand-in saw on its input
++static int enc_blocks;
++
++static void enc_block(const int16_t *mic, int16_t *spk, void *ctx)
++{
++	(void)spk;
++	(void)ctx;
++	memcpy(enc_mic, mic, sizeof enc_mic);
++	enc_blocks++;
++}
++
++// One type-6 frame from the host. The keyed form carries the µ-law of a ramp the air's input is checked
++// against; the unkeyed forms are the 192-byte squelch tail (keyup 0 with samples) and the 32-byte header-only
++// end-of-transmission marker
++static void feed_host_frame(bool keyup, bool tail, int16_t level, uint32_t now)
++{
++	uint8_t dat[USRP_ULAW_LEN];
++	uint8_t frame_wire[USRPS_MAX_FRAME];
++	size_t plen;
++
++	if (keyup || tail) {
++		int16_t pcm[USRP_FRAME_SAMPLES];
++		usrp_header_t h = {
++			.seq = host_seq++, .memory = 0, .keyup = keyup, .talkgroup = 0,
++			.type = USRP_TYPE_VOICE_ULAW, .mpxid = 0,
++		};
++
++		for (int i = 0; i < USRP_FRAME_SAMPLES; i++) {
++			pcm[i] = (int16_t)(level + i);
++		}
++		CHECK(usrp_pack(dat, sizeof dat, &h, pcm) == USRP_ULAW_LEN);
++		plen = USRP_ULAW_LEN;
++	} else {
++		memset(dat, 0, USRP_HEADER_LEN);
++		memcpy(dat, "USRP", 4);
++		put32be(dat + 4, host_seq++);
++		put32be(dat + 20, USRP_TYPE_VOICE_ULAW);	// keyup 0: no field to set
++		plen = USRP_HEADER_LEN;
++	}
++	size_t n = usrps_frame(frame_wire, sizeof frame_wire, dat, (uint16_t)plen);
++
++	CHECK(n == plen + 5);
++	side_feed_raw(frame_wire, n, now);
++}
++
++// What the DMR stand-in must have seen: the ramp's µ-law, decoded by the same table both ends ship
++static int16_t host_ramp(int16_t level, int i)
++{
++	return usrp_ulaw_decode(usrp_ulaw_encode((int16_t)(level + i)));
++}
++
++static void case_rx_ptt_stream(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	CHECK(AUDIO_BLOCK_SAMPLES == USRP_FRAME_SAMPLES);	// one frame is one block: the push is whole
++	side_feed_hex(dmr, 1000);
++	CHECK(take_replies(r, 8) == 1);			// the Enter Status
++	audio_mux_stats_t st;
++
++	audio_mux_stats(&st);
++	uint32_t pushes0 = st.tx_pushes;
++	feed_host_frame(true, false, 100, 1000);		// keyed on the first frame
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 1 && r[0].is_status && r[0].state == USRPS_ST_HOST_TX);
++	int heartbeats = 0;
++
++	for (uint32_t t = 1020; t < 3020u; t += 20) {		// 2 s of frames at 50/s, polled as the task runs
++		feed_host_frame(true, false, (int16_t)(100 + (t - 1020) / 20u), t);
++		usrp_serial_poll(t, true);
++		heartbeats += take_replies(r, 8);
++	}
++	audio_mux_stats(&st);
++	CHECK(st.tx_pushes == pushes0 + 101);			// every keyed frame pushed, exactly once
++	CHECK(ptt_host_calls == 1);			// a held level re-asks nothing: one key, one unkey to come
++	CHECK(heartbeats == 2);				// the second-wise heartbeat while keyed, nothing else moved
++	feed_host_frame(false, false, 0, 3020);		// the header-only form unkeys
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 1);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == 0);
++	audio_mux_stats(&st);
++	CHECK(st.tx_pushes == pushes0 + 101);			// the unkeying form carries no samples: nothing pushed
++}
++
++static void case_rx_air_path(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	CHECK(wrapped->start(enc_block, NULL));		// the radio's user: the DMR encoder's stand-in
++	audio_mux_service(1000);
++	CHECK(fake_running);
++	feed_host_frame(true, false, 1000, 1000);		// keyed; the slip primes at its 60 ms target
++	CHECK(ptt_host_calls == 1);
++	take_replies(r, 8);
++	feed_host_frame(true, false, 2000, 1020);
++	feed_host_frame(true, false, 3000, 1040);
++	codec_block();
++	CHECK(enc_blocks == 1);				// while keyed the encoder's input is the jitter buffer
++	for (int i = 0; i < USRP_FRAME_SAMPLES; i++) {
++		CHECK(enc_mic[i] == host_ramp(1000, i));	// the host's voice, on the air path
++	}
++	audio_mux_stats_t st;
++
++	audio_mux_stats(&st);
++	uint32_t pushes = st.tx_pushes;
++	feed_host_frame(false, true, 9000, 1060);		// the 192-byte keyup-0 tail: unkeys at once
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_OPEN);
++	audio_mux_stats(&st);
++	CHECK(st.tx_pushes == pushes);			// the tail's samples were never pushed
++	codec_block();
++	CHECK(enc_blocks == 2);
++	for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++		CHECK(enc_mic[i] == 0);		// the microphone again: no queued host audio survived the unkey
++	}
++	feed_host_frame(true, false, 5000, 1080);		// a fresh key: the jitter buffer was reset at the key
++	take_replies(r, 8);
++	feed_host_frame(true, false, 5001, 1100);
++	feed_host_frame(true, false, 5002, 1120);
++	codec_block();
++	CHECK(enc_blocks == 3);
++	for (int i = 0; i < USRP_FRAME_SAMPLES; i++) {
++		CHECK(enc_mic[i] == host_ramp(5000, i));	// only the new transmission's audio, never the old
++	}
++}
++
++static void case_rx_watchdog_300(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	feed_host_frame(true, false, 100, 1000);		// keyed on the first frame, then silence
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	take_replies(r, 8);
++	usrp_serial_poll(1299, true);			// 299 ms: still keyed
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 0);
++	usrp_serial_poll(1300, true);			// the watchdog's window closes
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 2);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_WATCHDOG);
++	CHECK(r[1].is_status && r[1].state == USRPS_ST_OPEN && r[1].reason == 0);	// the recovery Status
++	usrp_serial_poll(1320, true);
++	CHECK(take_replies(r, 8) == 0);
++	// the watchdog forgets the host's level (usrp_link clears its keyed on timeout): the keyup frames that
++	// follow are a fresh request, and one keys again through the same checks
++	feed_host_frame(true, false, 200, 1400);
++	CHECK(ptt_host_calls == 3 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);
++}
++
++static void case_rx_stale_push(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	// the audio path's own key (no keyup frame: the parse is not involved): the stale check is its guard
++	CHECK(usrp_serial_host_ptt(true));
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);
++	usrp_serial_poll(1020, true);			// the stale clock's baseline
++	usrp_serial_poll(1400, true);			// past the keyup watchdog's 300 ms: it is not armed
++	CHECK(ptt_host_calls == 1);			// no keyed frame ever armed it, so the key holds
++	CHECK(take_replies(r, 8) == 0);
++	usrp_serial_poll(2019, true);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);	// the heartbeat, still keyed
++	usrp_serial_poll(2020, true);			// the second without a push
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 2);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_WATCHDOG);
++	CHECK(r[1].is_status && r[1].reason == 0);
++}
++
++static void case_rx_tx_inhibit(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	tview.state = RS_TX_DENIED;			// the radio's answer to the keyup: refused, never keyed
++	tview.tx_deny = TXDENY_INHIBIT;
++	feed_host_frame(true, false, 100, 1000);
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);	// the key was asked; the radio denied it
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);
++	usrp_serial_poll(1020, true);			// the session mirrors the radio's refusal and says why
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 2);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_TX_INHIBIT);
++	CHECK(r[1].is_status && r[1].state == USRPS_ST_OPEN && r[1].reason == 0);
++	usrp_serial_poll(1040, true);
++	CHECK(take_replies(r, 8) == 0);
++	// the host still holds its key: a held level re-asks nothing, the refused channel is not hammered
++	feed_host_frame(true, false, 200, 1060);
++	feed_host_frame(true, false, 300, 1080);
++	CHECK(ptt_host_calls == 2);
++	CHECK(take_replies(r, 8) == 0);
++	// release, then press again: a fresh edge asks again, and is refused again the same way
++	feed_host_frame(false, false, 0, 1100);
++	CHECK(ptt_host_calls == 2);			// already unkeyed: the release is idempotent
++	feed_host_frame(true, false, 400, 1120);
++	CHECK(ptt_host_calls == 3 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);
++	usrp_serial_poll(1140, true);
++	CHECK(ptt_host_calls == 4 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 2);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_TX_INHIBIT);
++	CHECK(r[1].reason == 0);
++}
++
++static void case_rx_tot(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	feed_host_frame(true, false, 100, 1000);
++	take_replies(r, 8);
++	tview.state = RS_TX;				// the radio took it: our transmission, on the air
++	tview.host_audio = true;
++	for (uint32_t t = 1020; t < 1400; t += 20) {
++		feed_host_frame(true, false, 100, t);
++		usrp_serial_poll(t, true);
++	}
++	take_replies(r, 8);
++	CHECK(ptt_host_calls == 1);			// a second of clean transmission: still keyed, no refusals
++	tview.state = RS_TX_DENIED;			// the radio's time-out ended it (radio_sm: the deny names it)
++	tview.tx_deny = TXDENY_TIMEOUT;
++	usrp_serial_poll(1420, true);
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 0);
++	CHECK(take_replies(r, 8) == 2);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_TOT);
++	CHECK(r[1].is_status && r[1].reason == 0);
++	// the host still holds its key: the time-out is not defeated the moment it is reported
++	feed_host_frame(true, false, 200, 1440);
++	feed_host_frame(true, false, 300, 1460);
++	CHECK(ptt_host_calls == 2);
++	// release and press again: a fresh transmission, as after any time-out
++	feed_host_frame(false, false, 0, 1480);
++	tview.state = RS_TX;
++	tview.host_audio = true;
++	feed_host_frame(true, false, 400, 1500);
++	CHECK(ptt_host_calls == 3 && ptt_host_last == 1);
++	take_replies(r, 8);
++	usrp_serial_poll(1520, true);
++	CHECK(take_replies(r, 8) == 0);			// on the air, nothing to report
++}
++
++static void case_rx_local_ptt_unkeys(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	feed_host_frame(true, false, 100, 1000);
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	take_replies(r, 8);
++	// the local operator's key takes the transmitter (radio_sm's takeover publishes host_audio false)
++	tview.state = RS_TX;
++	tview.host_audio = false;
++	usrp_serial_poll(1020, true);
++	CHECK(ptt_host_calls == 1);			// the session never unkeys the local operator's radio
++	CHECK(take_replies(r, 8) == 1);
++	CHECK(r[0].is_status && r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_PREEMPTED);
++	// the host's held key keeps streaming: no fresh edge, no refusal spam - the Status already said it
++	feed_host_frame(true, false, 200, 1040);
++	feed_host_frame(true, false, 300, 1060);
++	CHECK(ptt_host_calls == 1);
++	CHECK(take_replies(r, 8) == 0);
++	tview.state = RS_IDLE;			// the local key releases
++	usrp_serial_poll(1080, true);
++	CHECK(take_replies(r, 8) == 1 && r[0].reason == 0);	// the release's Status, as preempted's always has
++	feed_host_frame(false, false, 0, 1100);		// the host releases its held key ...
++	feed_host_frame(true, false, 400, 1120);		// ... and presses again: a fresh edge
++	CHECK(ptt_host_calls == 2 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);
++}
++
++// A local press that landed since the last 20 ms poll still wins: the host's keyup 0 must not drop the local
++// operator's transmission, and a host key request in that window is refused (review OR-19, stale view)
++static void case_rx_local_ptt_between_polls(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	feed_host_frame(true, false, 100, 1000);
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	take_replies(r, 8);
++	tview.state = RS_TX;			// the local key, with no poll since
++	tview.host_audio = false;
++	feed_host_frame(false, false, 0, 1005);	// the host's keyup 0 in the same window
++	CHECK(ptt_host_calls == 1);		// the local transmission was not unkeyed
++	r[0].reason = 0;
++	int n = take_replies(r, 8);
++	CHECK(n >= 1 && r[n - 1].is_status && r[n - 1].reason == USRPS_ERR_PREEMPTED);
++	// a fresh session, the same race on the key side: refused, never keyed
++	session_fresh();
++	side_feed_hex(dmr, 3000);
++	take_replies(r, 8);
++	tview.state = RS_TX;
++	tview.host_audio = false;
++	feed_host_frame(true, false, 100, 3010);
++	CHECK(ptt_host_calls == 0);
++	n = take_replies(r, 8);
++	CHECK(n >= 1 && r[n - 1].reason == USRPS_ERR_PREEMPTED && r[n - 1].state == USRPS_ST_OPEN);
++	tview.state = RS_IDLE;
++}
++
++// The 180 s per-transmission cap (usrp.h USRP_TX_MAX_MS): a host that never stops sending keyed frames is unkeyed
++// and told tot, even though neither watchdog ever fires
++static void case_rx_tx_cap_180s(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	take_replies(r, 8);
++	uint32_t t = 1000, seq = 100;
++	feed_host_frame(true, false, seq++, t);
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	uint32_t unkeyed_at = 0;
++	int saw_tot = 0;
++	for (; t < 1000 + 185000u && !unkeyed_at; t += 100) {
++		feed_host_frame(true, false, seq++, t);
++		usrp_serial_poll(t + 10, true);
++		int n = take_replies(r, 8);	// the heartbeats drain as they come
++		for (int i = 0; i < n; i++) {
++			saw_tot |= r[i].is_status && r[i].reason == USRPS_ERR_TOT;
++		}
++		if (ptt_host_last == 0) {
++			unkeyed_at = t + 10;
++		}
++	}
++	CHECK(unkeyed_at >= 1000 + 180000u && unkeyed_at < 1000 + 180200u);
++	CHECK(saw_tot);
++	// the host keeps streaming keyed frames: it must stay unkeyed (no re-key restarting the cap)
++	int calls = ptt_host_calls;
++	for (uint32_t k = 0; k < 40; k++, t += 100) {
++		feed_host_frame(true, false, seq++, t);
++		usrp_serial_poll(t + 10, true);
++		(void)take_replies(r, 8);
++	}
++	CHECK(ptt_host_calls == calls && ptt_host_last == 0);
++}
++
++static void case_rx_refused_frames_never_key(void)
++{
++	const usrps_vec_t *dmr = find_vector("enter-dmr");
++	const usrps_vec_t *wreck = find_vector("reject-corrupted-keyup");
++	const usrps_vec_t *pcm = find_vector("reject-type0-pcm");
++	const usrps_vec_t *huge = find_vector("reject-oversize-length");
++	reply_t r[8];
++
++	session_fresh();
++	side_feed_hex(dmr, 1000);
++	CHECK(take_replies(r, 8) == 1);
++	audio_mux_stats_t st;
++
++	audio_mux_stats(&st);
++	uint32_t pushes = st.tx_pushes;
++	side_feed_raw(wreck->hex, wreck->hex_len, 1010);	// a bad-CRC keyed frame never keys
++	CHECK(ptt_host_calls == 0);
++	audio_mux_stats(&st);
++	CHECK(st.tx_pushes == pushes);
++	CHECK(take_replies(r, 8) == 0);
++	side_feed_raw(pcm->hex, pcm->hex_len, 1020);	// type 0 (16-bit PCM) and ...
++	side_feed_raw(huge->hex, huge->hex_len, 1030);	// ... an oversize length: refused, no side effects
++	CHECK(ptt_host_calls == 0);
++	audio_mux_stats(&st);
++	CHECK(st.tx_pushes == pushes);
++	CHECK(take_replies(r, 8) == 0);
++	feed_host_frame(true, false, 100, 1040);		// the next valid frame still keys: nothing was wedged
++	CHECK(ptt_host_calls == 1 && ptt_host_last == 1);
++	CHECK(take_replies(r, 8) == 1 && r[0].state == USRPS_ST_HOST_TX);
++	audio_mux_stats(&st);
++	CHECK(st.tx_pushes == pushes + 1);
++	usrp_serial_poll(2040, true);			// a second past, and the keyed session's air went silent
++	CHECK(take_replies(r, 8) == 2);			// the watchdog's unkey and its recovery
++	CHECK(r[0].state == USRPS_ST_OPEN && r[0].reason == USRPS_ERR_WATCHDOG);
++	CHECK(r[0].badf == 3);				// the three refused frames, counted since Enter
++	CHECK(r[1].reason == 0 && r[1].badf == 3);
++}
++
++int main(void)
++{
++	run_case("crc-check-value", case_crc_check_value);
++	run_case("ulaw-spot-table", case_ulaw_spot_table);
++	run_case("vector-roundtrip", case_vector_roundtrip);
++	run_case("vector-split-reads", case_vector_split_reads);
++	run_case("vector-rejects", case_vector_rejects);
++	run_case("zero-length-payload-refused", case_zero_length_payload);
++	run_case("truncated-frame", case_truncated_frame);
++	run_case("noise-burst", case_noise_burst);
++	run_case("random-roundtrip", case_random_roundtrip);
++	run_case("byte-flip-sweep", case_byte_flip_sweep);
++	run_case("interleaved-debug-frame", case_interleaved_debug_frame);
++	run_case("session-enter-status", case_session_enter_status);
++	run_case("session-host-idle", case_session_host_idle);
++	run_case("session-cps-busy", case_session_cps_busy);
++	run_case("session-local-ptt-preempts", case_session_local_ptt_preempts);
++	run_case("session-leave-then-radio-audio", case_session_leave_then_radio_audio);
++	run_case("session-enter-refusals", case_session_enter_refusals);
++	run_case("session-audio-without-enter", case_session_audio_without_enter);
++	run_case("session-heartbeat-and-badf", case_session_heartbeat_and_badf);
++	run_case("session-port-drop", case_session_port_drop);
++	run_case("session-owner-change-ends", case_session_owner_change_ends);
++	run_case("session-rx-suspended", case_session_rx_suspended);
++	run_case("tx-stream", case_tx_stream);
++	run_case("tx-squelch-and-tail", case_tx_squelch_and_tail);
++	run_case("tx-host-ptt-is-half-duplex", case_tx_host_ptt_is_half_duplex);
++	run_case("tx-suspended-silence", case_tx_suspended_silence);
++	run_case("tx-slow-sink", case_tx_slow_sink);
++	run_case("tx-queue-drops-oldest", case_tx_queue_drops_oldest);
++	run_case("rx-ptt-stream", case_rx_ptt_stream);
++	run_case("rx-air-path", case_rx_air_path);
++	run_case("rx-watchdog-300", case_rx_watchdog_300);
++	run_case("rx-stale-push-1s", case_rx_stale_push);
++	run_case("rx-tx-inhibit", case_rx_tx_inhibit);
++	run_case("rx-tot", case_rx_tot);
++	run_case("rx-local-ptt-unkeys", case_rx_local_ptt_unkeys);
++	run_case("rx-local-ptt-between-polls", case_rx_local_ptt_between_polls);
++	run_case("rx-tx-cap-180s", case_rx_tx_cap_180s);
++	run_case("rx-refused-never-key", case_rx_refused_frames_never_key);
++	if (failures) {
++		printf("usrpSerialTest: %d of %d checks FAILED\n", failures, checks);
++		return 1;
++	}
++	printf("usrpSerialTest: all %d checks passed\n", checks);
++	return 0;
++}
+diff --git a/tests/host/usrpSerialVectors.h b/tests/host/usrpSerialVectors.h
+new file mode 100644
+index 0000000..3d05f45
+--- /dev/null
++++ b/tests/host/usrpSerialVectors.h
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Generated by: node firmware/open-radio/scripts/gen-usrp-serial-vectors.mjs > firmware/open-radio/tests/usrpSerialVectors.h
++// from test/vectors/serial-audio.json (format open-radio-serial-audio/1), the shared golden vectors of
++// docs/design/OR-E-network-radio.md. Never edit by hand: change the JSON and regenerate.
++#ifndef OR_USRP_SERIAL_VECTORS_H
++#define OR_USRP_SERIAL_VECTORS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define USRPS_CRC_CHECK_ASCII "123456789"
++#define USRPS_CRC_CHECK_VALUE 0x29B1
++
++// A reference debug-link frame (the vectors' debuglink entry) whose payload carries 0xA6 bytes: the
++// one-owner demux consumes it whole, by its own length
++static const uint8_t usrps_dbg_frame[] = { 0xa5, 0x5a, 0x01, 0x41, 0x03, 0x00, 0xa6, 0x5a, 0x00, 0x85, 0x66 };
++
++// The mu-law spot table of the vectors' "ulaw" entry: the codec's byte <-> pcm16 pairs, both zero codes
++static const struct { uint8_t ulaw; int16_t pcm16; } usrps_ulaw_spots[] = {
++	{ 0x00, -32124 },
++	{ 0x01, -31100 },
++	{ 0x0f, -16764 },
++	{ 0x10, -15996 },
++	{ 0x1f, -8316 },
++	{ 0x20, -7932 },
++	{ 0x3f, -1980 },
++	{ 0x40, -1884 },
++	{ 0x5f, -396 },
++	{ 0x60, -372 },
++	{ 0x7e, -8 },
++	{ 0x7f, 0 },
++	{ 0x80, 32124 },
++	{ 0x81, 31100 },
++	{ 0xfe, 8 },
++	{ 0xff, 0 },
++};
++#define USRPS_ULAW_SPOTS (sizeof usrps_ulaw_spots / sizeof usrps_ulaw_spots[0])
++
++// A session frame's TLV, as the vectors expect it
++typedef struct {
++	uint8_t id, len;
++	uint8_t val[8];
++} usrps_vec_tlv_t;
++
++// One golden vector: the wire bytes, and what the codec must make of them
++typedef struct {
++	const char *name;
++	const uint8_t *hex;
++	size_t hex_len;
++	const char *reject;	// NULL: a frame the codec must take; else the reject name, and no state change
++	int taken;		// rejects: the bytes taken before resynchronizing (-1: all it was given)
++	const char *kind;	// accepts: "audio" or "session"
++	uint32_t seq, memory, talkgroup, type, mpxid;	// audio: the datagram header's fields
++	bool keyup;		// audio
++	size_t samples;		// audio: the mu-law byte count (160 with the body, 0 for the header-only form)
++	const uint8_t *ulaw;	// audio
++	size_t ulaw_len;
++	const int16_t *pcm16;	// audio: the mu-law bytes decoded, pinning the codec's table
++	size_t pcm16_len;
++	uint8_t sid;		// session: the frame id
++	usrps_vec_tlv_t tlvs[8];	// session: the TLVs, in id order
++	size_t tlv_count;
++} usrps_vec_t;
++
++static const uint8_t usrps_v0_hex[] = { 0xa6, 0xc0, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0x4a, 0x8b };
++static const uint8_t usrps_v0_ulaw[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f };
++static const int16_t usrps_v0_pcm[] = { -32124, -31100, -30076, -29052, -28028, -27004, -25980, -24956, -23932, -22908, -21884, -20860, -19836, -18812, -17788, -16764, -15996, -15484, -14972, -14460, -13948, -13436, -12924, -12412, -11900, -11388, -10876, -10364, -9852, -9340, -8828, -8316, -7932, -7676, -7420, -7164, -6908, -6652, -6396, -6140, -5884, -5628, -5372, -5116, -4860, -4604, -4348, -4092, -3900, -3772, -3644, -3516, -3388, -3260, -3132, -3004, -2876, -2748, -2620, -2492, -2364, -2236, -2108, -1980, -1884, -1820, -1756, -1692, -1628, -1564, -1500, -1436, -1372, -1308, -1244, -1180, -1116, -1052, -988, -924, -876, -844, -812, -780, -748, -716, -684, -652, -620, -588, -556, -524, -492, -460, -428, -396, -372, -356, -340, -324, -308, -292, -276, -260, -244, -228, -212, -196, -180, -164, -148, -132, -120, -112, -104, -96, -88, -80, -72, -64, -56, -48, -40, -32, -24, -16, -8, 0, 32124, 31100, 30076, 29052, 28028, 27004, 25980, 24956, 23932, 22908, 21884, 20860, 19836, 18812, 17788, 16764, 15996, 15484, 14972, 14460, 13948, 13436, 12924, 12412, 11900, 11388, 10876, 10364, 9852, 9340, 8828, 8316 };
++static const uint8_t usrps_v1_hex[] = { 0xa6, 0xc0, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03, 0x25 };
++static const uint8_t usrps_v1_ulaw[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++static const int16_t usrps_v1_pcm[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++static const uint8_t usrps_v2_hex[] = { 0xa6, 0x20, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa6, 0xc0 };
++static const uint8_t usrps_v3_hex[] = { 0xa6, 0xc0, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x82, 0x95 };
++static const uint8_t usrps_v3_ulaw[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++static const int16_t usrps_v3_pcm[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++static const uint8_t usrps_v4_hex[] = { 0xa6, 0x04, 0x00, 0x01, 0x01, 0x01, 0x00, 0x04, 0x7a };
++static const uint8_t usrps_v5_hex[] = { 0xa6, 0x04, 0x00, 0x01, 0x01, 0x01, 0x01, 0x25, 0x6a };
++static const uint8_t usrps_v6_hex[] = { 0xa6, 0x01, 0x00, 0x02, 0xee, 0xdb };
++static const uint8_t usrps_v7_hex[] = { 0xa6, 0x19, 0x00, 0x03, 0x01, 0x01, 0x01, 0x02, 0x01, 0x00, 0x03, 0x01, 0x01, 0x04, 0x01, 0x00, 0x05, 0x01, 0x00, 0x06, 0x01, 0x02, 0x07, 0x04, 0x03, 0x00, 0x00, 0x00, 0x9a, 0xd6 };
++static const uint8_t usrps_v8_hex[] = { 0xa6, 0x04, 0x00, 0x04, 0x04, 0x01, 0x01, 0x90, 0x3d };
++static const uint8_t usrps_v9_hex[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xa6, 0x04, 0x00, 0x01, 0x01, 0x01, 0x00, 0x04, 0x7a };
++static const uint8_t usrps_v10_hex[] = { 0xa6, 0x04, 0x00, 0x01, 0x01, 0x01, 0x00, 0x04, 0x7b };
++static const uint8_t usrps_v11_hex[] = { 0xa6, 0xc0, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03, 0x25 };
++static const uint8_t usrps_v12_hex[] = { 0xa6, 0xc1, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
++static const uint8_t usrps_v13_hex[] = { 0xa6, 0x60, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf1, 0x57 };
++static const uint8_t usrps_v14_hex[] = { 0xa6, 0x20, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xf8 };
++static const uint8_t usrps_v15_hex[] = { 0xa6, 0xc0, 0x00, 0x55, 0x53, 0x52, 0x50, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04 };
++static const uint8_t usrps_v16_hex[] = { 0xa6, 0xbc, 0x00, 0x55, 0x53, 0x52, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x85, 0xfb };
++static const uint8_t usrps_v17_hex[] = { 0xa6, 0x04, 0x00, 0x05, 0x01, 0x01, 0x00, 0xf5, 0xb0 };
++static const uint8_t usrps_v18_hex[] = { 0xa6, 0x04, 0x00, 0x03, 0x07, 0x40, 0x03, 0x52, 0x2b };
++
++static const usrps_vec_t usrps_vectors[] = {
++	{ /* radio-rx-ulaw-max-frame */
++		.name = "radio-rx-ulaw-max-frame", .hex = usrps_v0_hex, .hex_len = 197,
++		.reject = NULL, .taken = -1,
++		.kind = "audio", .seq = 7u, .memory = 0u, .talkgroup = 0u,
++		.type = 6u, .mpxid = 0u, .keyup = true,
++		.samples = 160,
++		.ulaw = usrps_v0_ulaw, .ulaw_len = 160,
++		.pcm16 = usrps_v0_pcm, .pcm16_len = 160,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* host-tx-ulaw-silence */
++		.name = "host-tx-ulaw-silence", .hex = usrps_v1_hex, .hex_len = 197,
++		.reject = NULL, .taken = -1,
++		.kind = "audio", .seq = 42u, .memory = 0u, .talkgroup = 0u,
++		.type = 6u, .mpxid = 0u, .keyup = true,
++		.samples = 160,
++		.ulaw = usrps_v1_ulaw, .ulaw_len = 160,
++		.pcm16 = usrps_v1_pcm, .pcm16_len = 160,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* keyup0-header-only */
++		.name = "keyup0-header-only", .hex = usrps_v2_hex, .hex_len = 37,
++		.reject = NULL, .taken = -1,
++		.kind = "audio", .seq = 43u, .memory = 0u, .talkgroup = 0u,
++		.type = 6u, .mpxid = 0u, .keyup = false,
++		.samples = 0,
++		.ulaw = NULL, .ulaw_len = 0,
++		.pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* radio-rx-keyup0-full */
++		.name = "radio-rx-keyup0-full", .hex = usrps_v3_hex, .hex_len = 197,
++		.reject = NULL, .taken = -1,
++		.kind = "audio", .seq = 8u, .memory = 0u, .talkgroup = 0u,
++		.type = 6u, .mpxid = 0u, .keyup = false,
++		.samples = 160,
++		.ulaw = usrps_v3_ulaw, .ulaw_len = 160,
++		.pcm16 = usrps_v3_pcm, .pcm16_len = 160,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* enter-dmr */
++		.name = "enter-dmr", .hex = usrps_v4_hex, .hex_len = 9,
++		.reject = NULL, .taken = -1,
++		.kind = "session", .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0,
++		.keyup = false, .samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 1,
++		.tlvs[0] = { 1, 1, { 0 } },
++		.tlv_count = 1,
++	},
++	{ /* enter-fm */
++		.name = "enter-fm", .hex = usrps_v5_hex, .hex_len = 9,
++		.reject = NULL, .taken = -1,
++		.kind = "session", .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0,
++		.keyup = false, .samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 1,
++		.tlvs[0] = { 1, 1, { 1 } },
++		.tlv_count = 1,
++	},
++	{ /* leave */
++		.name = "leave", .hex = usrps_v6_hex, .hex_len = 6,
++		.reject = NULL, .taken = -1,
++		.kind = "session", .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0,
++		.keyup = false, .samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 2,
++		.tlv_count = 0,
++	},
++	{ /* status-open-fm-receiving */
++		.name = "status-open-fm-receiving", .hex = usrps_v7_hex, .hex_len = 30,
++		.reject = NULL, .taken = -1,
++		.kind = "session", .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0,
++		.keyup = false, .samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 3,
++		.tlvs[0] = { 1, 1, { 1 } },
++		.tlvs[1] = { 2, 1, { 0 } },
++		.tlvs[2] = { 3, 1, { 1 } },
++		.tlvs[3] = { 4, 1, { 0 } },
++		.tlvs[4] = { 5, 1, { 0 } },
++		.tlvs[5] = { 6, 1, { 2 } },
++		.tlvs[6] = { 7, 4, { 3, 0, 0, 0 } },
++		.tlv_count = 7,
++	},
++	{ /* error-busy-port-owned */
++		.name = "error-busy-port-owned", .hex = usrps_v8_hex, .hex_len = 9,
++		.reject = NULL, .taken = -1,
++		.kind = "session", .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0,
++		.keyup = false, .samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 4,
++		.tlvs[0] = { 4, 1, { 1 } },
++		.tlv_count = 1,
++	},
++	{ /* noise-then-enter */
++		.name = "noise-then-enter", .hex = usrps_v9_hex, .hex_len = 25,
++		.reject = NULL, .taken = -1,
++		.kind = "session", .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0,
++		.keyup = false, .samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 1,
++		.tlvs[0] = { 1, 1, { 0 } },
++		.tlv_count = 1,
++	},
++	{ /* reject-bad-crc */
++		.name = "reject-bad-crc", .hex = usrps_v10_hex, .hex_len = 9,
++		.reject = "bad_crc", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-corrupted-keyup */
++		.name = "reject-corrupted-keyup", .hex = usrps_v11_hex, .hex_len = 197,
++		.reject = "bad_crc", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-oversize-length */
++		.name = "reject-oversize-length", .hex = usrps_v12_hex, .hex_len = 8,
++		.reject = "too_long", .taken = 3,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-short-keyed-body */
++		.name = "reject-short-keyed-body", .hex = usrps_v13_hex, .hex_len = 101,
++		.reject = "bad_length", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-type0-pcm */
++		.name = "reject-type0-pcm", .hex = usrps_v14_hex, .hex_len = 37,
++		.reject = "bad_type", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-truncated-audio */
++		.name = "reject-truncated-audio", .hex = usrps_v15_hex, .hex_len = 40,
++		.reject = "truncated", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-bad-magic */
++		.name = "reject-bad-magic", .hex = usrps_v16_hex, .hex_len = 193,
++		.reject = "bad_magic", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-unknown-session-id */
++		.name = "reject-unknown-session-id", .hex = usrps_v17_hex, .hex_len = 9,
++		.reject = "bad_frame", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++	{ /* reject-tlv-overrun */
++		.name = "reject-tlv-overrun", .hex = usrps_v18_hex, .hex_len = 9,
++		.reject = "bad_frame", .taken = -1,
++		.kind = NULL, .seq = 0, .memory = 0, .talkgroup = 0, .type = 0, .mpxid = 0, .keyup = false,
++		.samples = 0, .ulaw = NULL, .ulaw_len = 0, .pcm16 = NULL, .pcm16_len = 0,
++		.sid = 0, .tlv_count = 0,
++	},
++};
++
++#define USRPS_VECTORS (sizeof usrps_vectors / sizeof usrps_vectors[0])
++
++#endif
+diff --git a/tests/host/usrp_serial.mk b/tests/host/usrp_serial.mk
+new file mode 100644
+index 0000000..1c38c04
+--- /dev/null
++++ b/tests/host/usrp_serial.mk
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 The RadioFoundry Authors
++# Included by tests/host/Makefile in the patched build tree (firmware/open-radio/patches): the serial audio
++# codec's host test, against the shared golden vectors (usrpSerialVectors.h, generated from
++# test/vectors/serial-audio.json). `make -C tests/host usrpSerialTest` / `run-usrp-serial`
++USRPS := $(CORE)/usbaudio/usrp_serial.c $(CORE)/usbaudio/usrp.c $(CORE)/debuglink/dl_frame.c \
++        $(CORE)/usbaudio/audio_mux.c $(CORE)/usbaudio/pcm_slip.c
++TESTS += usrpSerialTest
++
++usrpSerialTest: usrpSerialTest.c $(USRPS) $(CORE)/usbaudio/usrp_serial.h $(CORE)/usbaudio/usrp.h \
++                $(CORE)/debuglink/dl_frame.h usrpSerialVectors.h
++	$(CC) $(CFLAGS) $(CORE_HAL) -Wshadow -DCONFIG_USRP_SERIAL=1 -o $@ usrpSerialTest.c $(USRPS)
++
++run-usrp-serial: usrpSerialTest
++	./usrpSerialTest
++.PHONY: run-usrp-serial

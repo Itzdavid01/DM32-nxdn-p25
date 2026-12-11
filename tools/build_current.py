@@ -439,6 +439,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'knob-zone-channel-keys.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'knob-zone-channel-keys-es.patch', cwd=tree)
+	# Radio audio over the programming cable (CONFIG_USRP_SERIAL): FM receive and transmit for a host computer
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-serial-audio.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
@@ -551,6 +553,7 @@ def main():
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
+	options['USRP_SERIAL'] = 'y'
 	if args.dstar_tx_gmsk:
 		options['DSTAR_TX_GMSK'] = 'y'
 	options.update({name: 'y' if key in args.with_modules or (key in SIGNAL_MODULES and key not in disabled)
