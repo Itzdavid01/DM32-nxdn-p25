@@ -1,0 +1,33 @@
+--- a/core/app/app.c
++++ b/core/app/app.c
+@@ -56,7 +56,7 @@
+ // words: the radio core's set-up runs here at boot (radio_sm_init, 584 bytes of frame on an HR_C7000 radio, then the APRS
+ // identity load or a DMR VFO's contact search down to the flash driver); 512 left that radio 88 bytes (make stack-check)
+ #ifndef START_TASK_STACK
+-#define START_TASK_STACK	640
++#define START_TASK_STACK	736
+ #endif
+ #define HOUSEKEEPING_MS		100
+ #define POWER_OFF_TX_MS		200	// after the PTT release, before the latch drops
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -55,7 +55,7 @@
+ #define RADIO_TASK_PRIORITY	4
+ #ifndef RADIO_TASK_STACK
+ #if CONFIG_DMR
+-#define RADIO_TASK_STACK	768	// words: the DMR call stack and the AMBE FEC run here
++#define RADIO_TASK_STACK	896	// words: the DMR call stack and the AMBE FEC run here
+ #else
+ #define RADIO_TASK_STACK	512	// words
+ #endif
+--- a/platform/hrc7000/dmr_glue.c
++++ b/platform/hrc7000/dmr_glue.c
+@@ -34,7 +34,7 @@
+ 
+ #define DMR_TASK_PRIORITY	(configMAX_PRIORITIES - 2)
+ #ifndef DMR_TASK_STACK
+-#define DMR_TASK_STACK		512	// words: the stack's callback runs on it
++#define DMR_TASK_STACK		576	// words: the stack's callback runs on it
+ #endif
+ #define DMR_POLL_MS		10
+ 
