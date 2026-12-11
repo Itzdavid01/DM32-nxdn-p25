@@ -83,6 +83,15 @@ jobs:
             --board dm32 --git "$GITHUB_SHA"
           (cd dist && sha256sum --check SHA256SUMS)
 
+      - name: Test P25 Phase 2 grants and receive timing
+        working-directory: build/p25-phase2/tests/host
+        run: |
+          make -j4 p25TrunkTest radioCoreTestP25T hrc7000AirTest phase2ReceiveGateTest
+          ./p25TrunkTest
+          ./radioCoreTestP25T
+          ./hrc7000AirTest
+          ./phase2ReceiveGateTest
+
       - name: Keep experimental P25 Phase 2 artifact
         uses: actions/upload-artifact@v4
         with:
