@@ -8,6 +8,11 @@ before you install it:
 - Transmit on a trunked system only if its administrator authorized you and assigned your unit ID.
 - Protected calls play when the radio supports the selected algorithm and has its key. For NXDN conventional voice, see [NXDN 15-bit scrambler](#nxdn-15-bit-scrambler).
 
+## Display style
+
+Choose **Settings → Display → Visual style → Light Pink** for the pastel Bubbles palette.
+It uses blush cards, plum text and a darker pink selection. The Spanish menu calls it **Rosa claro**.
+
 ## Channel modes
 
 | Mode | Screen | What it is |

@@ -517,7 +517,7 @@ def main():
 				write_profiles(tree, 'dm32', args.p25_phase2_calibration)
 			except (KeyError, OSError, TypeError, ValueError) as error:
 				ap.error(str(error))
-	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch'):
+	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch', 'ui-bubble-light-pink.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
